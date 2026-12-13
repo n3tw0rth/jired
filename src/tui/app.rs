@@ -663,11 +663,15 @@ impl App {
                 let desc_s = fields.description.value().to_string();
                 let idx = *idx;
 
-                let hours = match hours_s.parse::<f32>() {
-                    Ok(h) if h > 0.0 && h < 24.0 => h,
-                    _ => {
-                        fields.error = Some("Hours must be a positive number < 24".into());
-                        return;
+                let hours = if hours_s == fields.initial_hours {
+                    None
+                } else {
+                    match hours_s.parse::<f32>() {
+                        Ok(h) if h > 0.0 && h < 24.0 => Some(h),
+                        _ => {
+                            fields.error = Some("Hours must be a positive number < 24".into());
+                            return;
+                        }
                     }
                 };
                 if !start_s.is_empty() && crate::utils::time::parse_hhmm(&start_s).is_err() {
@@ -680,9 +684,9 @@ impl App {
                 }
 
                 let patch = PendingPatch {
-                    hours: Some(hours),
-                    start: Some(start_s),
-                    end: Some(end_s),
+                    hours,
+                    start: (start_s != fields.initial_start).then_some(start_s),
+                    end: (end_s != fields.initial_end).then_some(end_s),
                     description: Some(desc_s),
                 };
                 self.modals.pop();
@@ -1161,12 +1165,18 @@ impl App {
             ));
             return;
         }
+        let initial_hours = format!("{:.2}", entry.hours);
+        let initial_start = entry.start_time.clone().unwrap_or_default();
+        let initial_end = entry.end_time.clone().unwrap_or_default();
         let fields = PendingEditDraft {
-            hours: Input::new(format!("{:.2}", entry.hours)),
-            start: Input::new(entry.start_time.clone().unwrap_or_default()),
-            end: Input::new(entry.end_time.clone().unwrap_or_default()),
+            hours: Input::new(initial_hours.clone()),
+            start: Input::new(initial_start.clone()),
+            end: Input::new(initial_end.clone()),
             description: Input::new(entry.description.clone()),
             error: None,
+            initial_hours,
+            initial_start,
+            initial_end,
         };
         self.modals.push(Modal::EditPending {
             idx: entry.idx,

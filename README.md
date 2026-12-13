@@ -53,6 +53,7 @@ klock pending push     #    …and push to all linked clocks
 
 - A project links to one or more **boards** (Jira, ClickUp) for ticket search and one or more **clocks** (Jira Worklog, Clockify) for time logging.
 - `klock stop` does not post anywhere — it queues a single pending entry per session, carrying the list of clocks it should fan out to.
+- `klock pending edit` keeps start, end and hours in step: change the start or end and the hours are recalculated; change the hours and the end moves (or the start, if you also give `--end`). An edit that sets all three to values that disagree is rejected.
 - `klock pending push` writes the entry to every linked clock. Per-clock outcomes are tracked, so a partial failure stays in the queue and the next `push` skips the clocks that already succeeded.
 - Clockify entries are written with a `[ISSUE-KEY] title` description and a `projectId` resolved by matching the Clockify project name to the Jira project — mirroring how the Clockify Jira marketplace app displays linked entries.
 - When you add a Jira worklog clock to a project that already has a Jira board, klock reuses the board's API token. No second authentication.

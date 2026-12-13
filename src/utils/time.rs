@@ -40,26 +40,31 @@ pub fn hhmm_arg(input: &str) -> std::result::Result<String, String> {
     parse_hhmm(input).map_err(|_| "expected HHMM (e.g. 0930) or 'now'".to_string())
 }
 
-pub fn hhmm_diff_hours(start: &str, stop: &str) -> Result<f32> {
-    let start_h: u32 = start
-        .get(0..2)
-        .and_then(|h| h.parse().ok())
-        .ok_or_else(|| KlockError::SessionError(format!("Invalid start time '{start}'.")))?;
-    let start_m: u32 = start
-        .get(2..4)
-        .and_then(|m| m.parse().ok())
-        .ok_or_else(|| KlockError::SessionError(format!("Invalid start time '{start}'.")))?;
-    let stop_h: u32 = stop
-        .get(0..2)
-        .and_then(|h| h.parse().ok())
-        .ok_or_else(|| KlockError::SessionError(format!("Invalid stop time '{stop}'.")))?;
-    let stop_m: u32 = stop
-        .get(2..4)
-        .and_then(|m| m.parse().ok())
-        .ok_or_else(|| KlockError::SessionError(format!("Invalid stop time '{stop}'.")))?;
+/// Minutes since midnight for a valid HHMM string.
+pub fn hhmm_to_minutes(s: &str) -> Option<u32> {
+    if s.len() != 4 || !s.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let h: u32 = s[0..2].parse().ok()?;
+    let m: u32 = s[2..4].parse().ok()?;
+    (h < 24 && m < 60).then_some(h * 60 + m)
+}
 
-    let start_mins = (start_h * 60 + start_m) as i32;
-    let stop_mins = (stop_h * 60 + stop_m) as i32;
+/// HHMM string for minutes since midnight. `minutes` must be under 24 * 60.
+pub fn minutes_to_hhmm(minutes: u32) -> String {
+    format!("{:02}{:02}", minutes / 60, minutes % 60)
+}
+
+/// "1h 05m" style duration, for messages.
+pub fn format_minutes(minutes: u32) -> String {
+    format!("{}h {:02}m", minutes / 60, minutes % 60)
+}
+
+pub fn hhmm_diff_hours(start: &str, stop: &str) -> Result<f32> {
+    let start_mins = hhmm_to_minutes(start)
+        .ok_or_else(|| KlockError::SessionError(format!("Invalid start time '{start}'.")))?;
+    let stop_mins = hhmm_to_minutes(stop)
+        .ok_or_else(|| KlockError::SessionError(format!("Invalid stop time '{stop}'.")))?;
 
     if stop_mins <= start_mins {
         return Err(KlockError::SessionError(
@@ -140,6 +145,24 @@ mod tests {
         );
         assert_eq!(parse_optional_hhmm("now").unwrap().unwrap().len(), 4);
         assert!(parse_optional_hhmm("2460").is_err());
+    }
+
+    #[test]
+    fn minutes_round_trip() {
+        assert_eq!(hhmm_to_minutes("0000"), Some(0));
+        assert_eq!(hhmm_to_minutes("0930"), Some(570));
+        assert_eq!(hhmm_to_minutes("2359"), Some(1439));
+        assert_eq!(minutes_to_hhmm(570), "0930");
+        assert_eq!(minutes_to_hhmm(1439), "2359");
+    }
+
+    #[test]
+    fn minutes_rejects_invalid() {
+        assert_eq!(hhmm_to_minutes("2400"), None);
+        assert_eq!(hhmm_to_minutes("0960"), None);
+        assert_eq!(hhmm_to_minutes("930"), None);
+        assert_eq!(hhmm_to_minutes("+930"), None);
+        assert_eq!(hhmm_to_minutes("now"), None);
     }
 
     #[test]

@@ -216,6 +216,11 @@ pub struct PendingEditDraft {
     pub end: Input,
     pub description: Input,
     pub error: Option<String>,
+    /// Field values when the modal opened. Only changed fields go into the patch,
+    /// so an untouched hours field doesn't conflict with a new start or end.
+    pub initial_hours: String,
+    pub initial_start: String,
+    pub initial_end: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

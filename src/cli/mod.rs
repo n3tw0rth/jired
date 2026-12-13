@@ -77,13 +77,13 @@ pub enum PendingAction {
     Edit {
         /// Pending entry index (see `pending list`)
         idx: u32,
-        /// Override hours (decimal)
+        /// New duration in hours (decimal). Moves the end time; with --end, moves the start
         #[arg(long)]
         hours: Option<f32>,
-        /// Override start time (HHMM or 'now')
+        /// New start time (HHMM or 'now'). Hours are recalculated
         #[arg(long, value_parser = hhmm_arg)]
         start: Option<String>,
-        /// Override end time (HHMM or 'now')
+        /// New end time (HHMM or 'now'). Hours are recalculated
         #[arg(long, value_parser = hhmm_arg)]
         end: Option<String>,
         /// Override description (the [KEY] prefix is added on push)

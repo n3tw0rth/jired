@@ -1,7 +1,9 @@
 use crate::clocks::{build_clock, TimeEntry};
-use crate::config::models::{AppConfig, PendingStore};
+use crate::config::models::{AppConfig, PendingEntry, PendingStore};
 use crate::error::{KlockError, Result};
-use crate::utils::time::parse_optional_hhmm;
+use crate::utils::time::{format_minutes, hhmm_to_minutes, minutes_to_hhmm, parse_optional_hhmm};
+
+const MINUTES_PER_DAY: u32 = 24 * 60;
 
 #[derive(Debug, Clone, Default)]
 pub struct PendingPatch {
@@ -39,20 +41,118 @@ pub fn apply_patch(store: &mut PendingStore, idx: u32, patch: PendingPatch) -> R
         .map(parse_optional_hhmm)
         .transpose()?;
     let end = patch.end.as_deref().map(parse_optional_hhmm).transpose()?;
+    let times = resolve_times(entry, start, end, patch.hours)?;
 
-    if let Some(h) = patch.hours {
-        entry.hours = h;
-    }
-    if let Some(s) = start {
-        entry.start_time = s;
-    }
-    if let Some(e) = end {
-        entry.end_time = e;
-    }
+    entry.start_time = times.start;
+    entry.end_time = times.end;
+    entry.hours = times.hours;
     if let Some(d) = patch.description {
         entry.description = d;
     }
     Ok(())
+}
+
+/// Start, end and hours of an entry after an edit.
+#[derive(Debug)]
+struct Times {
+    start: Option<String>,
+    end: Option<String>,
+    hours: f32,
+}
+
+/// Works out start, end and hours after an edit so the three agree.
+///
+/// `start`/`end`: `None` = not in the edit, `Some(None)` = cleared, `Some(Some(t))` = set.
+/// - Start or end changed, hours not: hours follow the new times.
+/// - Hours changed: the end moves (start + hours). If the edit sets the end but not the
+///   start, or the entry has no start, the start moves instead (end - hours).
+/// - All three set: they must agree, or the edit is rejected.
+fn resolve_times(
+    entry: &PendingEntry,
+    start: Option<Option<String>>,
+    end: Option<Option<String>>,
+    hours: Option<f32>,
+) -> Result<Times> {
+    let start_set = matches!(start, Some(Some(_)));
+    let end_set = matches!(end, Some(Some(_)));
+    let start_in_edit = start.is_some();
+    let end_in_edit = end.is_some();
+    let mut start = start.unwrap_or_else(|| entry.start_time.clone());
+    let mut end = end.unwrap_or_else(|| entry.end_time.clone());
+
+    let Some(hours) = hours else {
+        let hours = match (&start, &end) {
+            (Some(s), Some(e)) if start_set || end_set => minutes_between(s, e)? as f32 / 60.0,
+            _ => entry.hours,
+        };
+        return Ok(Times { start, end, hours });
+    };
+
+    let minutes = hours_to_minutes(hours)?;
+    match (&start, &end) {
+        (Some(s), Some(e)) if start_set && end_set => {
+            let between = minutes_between(s, e)?;
+            if between != minutes {
+                return Err(KlockError::ConfigError(format!(
+                    "Start, end and hours disagree: {s}-{e} is {}, not {}. Give two of them and klock works out the third.",
+                    format_minutes(between),
+                    format_minutes(minutes)
+                )));
+            }
+        }
+        (_, Some(e)) if end_set && !start_in_edit => start = Some(shift(e, -(minutes as i64))?),
+        (Some(s), _) if !end_in_edit => end = Some(shift(s, minutes as i64)?),
+        (None, Some(e)) if !start_in_edit => start = Some(shift(e, -(minutes as i64))?),
+        _ => {}
+    }
+
+    Ok(Times {
+        start,
+        end,
+        hours: minutes as f32 / 60.0,
+    })
+}
+
+/// Whole minutes for an hours value. Rejects anything under 1 minute or 24 hours and over.
+fn hours_to_minutes(hours: f32) -> Result<u32> {
+    let minutes = (hours * 60.0).round();
+    if !minutes.is_finite() || minutes < 1.0 {
+        return Err(KlockError::ConfigError(
+            "Hours must be at least 1 minute (0.02).".to_string(),
+        ));
+    }
+    if minutes >= MINUTES_PER_DAY as f32 {
+        return Err(KlockError::ConfigError(
+            "Hours must be less than 24.".to_string(),
+        ));
+    }
+    Ok(minutes as u32)
+}
+
+fn minutes_between(start: &str, end: &str) -> Result<u32> {
+    let invalid = |t: &str| KlockError::ConfigError(format!("Invalid time '{t}'."));
+    let s = hhmm_to_minutes(start).ok_or_else(|| invalid(start))?;
+    let e = hhmm_to_minutes(end).ok_or_else(|| invalid(end))?;
+    if e <= s {
+        return Err(KlockError::ConfigError(format!(
+            "End {end} must be after start {start}."
+        )));
+    }
+    Ok(e - s)
+}
+
+/// Moves an HHMM time by `minutes`. Errors if the result leaves the same day.
+fn shift(time: &str, minutes: i64) -> Result<String> {
+    let base = hhmm_to_minutes(time)
+        .ok_or_else(|| KlockError::ConfigError(format!("Invalid time '{time}'.")))?;
+    let moved = base as i64 + minutes;
+    if !(0..MINUTES_PER_DAY as i64).contains(&moved) {
+        return Err(KlockError::ConfigError(format!(
+            "Moving {time} by {} leaves the day. Entries can't cross midnight.",
+            format_minutes(minutes.unsigned_abs() as u32)
+        )));
+    }
+    Ok(minutes_to_hhmm(moved as u32))
 }
 
 pub fn remove(store: &mut PendingStore, idx: u32) -> Result<()> {
@@ -135,7 +235,6 @@ pub async fn push_all(cfg: &AppConfig, store: &mut PendingStore) -> PushReport {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::models::PendingEntry;
     use chrono::NaiveDate;
 
     fn store_with_entry() -> PendingStore {
@@ -168,10 +267,37 @@ mod tests {
         }
     }
 
+    fn patch_hours(start: Option<&str>, end: Option<&str>, hours: f32) -> PendingPatch {
+        PendingPatch {
+            hours: Some(hours),
+            ..patch(start, end)
+        }
+    }
+
+    /// Applies the patch to the 0900-1000 (1h) entry and returns (start, end, hours).
+    fn edit(p: PendingPatch) -> Result<(Option<String>, Option<String>, f32)> {
+        let mut store = store_with_entry();
+        apply_patch(&mut store, 1, p)?;
+        let e = &store.entries[0];
+        Ok((e.start_time.clone(), e.end_time.clone(), e.hours))
+    }
+
+    fn assert_times(
+        got: (Option<String>, Option<String>, f32),
+        start: &str,
+        end: &str,
+        hours: f32,
+    ) {
+        assert_eq!(got.0.as_deref(), Some(start));
+        assert_eq!(got.1.as_deref(), Some(end));
+        assert!((got.2 - hours).abs() < 1e-4, "hours {} != {hours}", got.2);
+    }
+
     #[test]
     fn patch_expands_now() {
         let mut store = store_with_entry();
-        apply_patch(&mut store, 1, patch(None, Some("now"))).unwrap();
+        // Clear the start so the result doesn't depend on the time of day.
+        apply_patch(&mut store, 1, patch(Some(""), Some("now"))).unwrap();
         let end = store.entries[0].end_time.clone().unwrap();
         assert_eq!(end.len(), 4);
         assert!(end.chars().all(|c| c.is_ascii_digit()));
@@ -182,6 +308,7 @@ mod tests {
         let mut store = store_with_entry();
         apply_patch(&mut store, 1, patch(Some(""), None)).unwrap();
         assert_eq!(store.entries[0].start_time, None);
+        assert_eq!(store.entries[0].hours, 1.0);
     }
 
     #[test]
@@ -194,5 +321,149 @@ mod tests {
         assert_eq!(e.start_time.as_deref(), Some("0900"));
         assert_eq!(e.end_time.as_deref(), Some("1000"));
         assert_eq!(e.hours, 1.0);
+    }
+
+    #[test]
+    fn start_edit_recalculates_hours() {
+        assert_times(
+            edit(patch(Some("0830"), None)).unwrap(),
+            "0830",
+            "1000",
+            1.5,
+        );
+    }
+
+    #[test]
+    fn end_edit_recalculates_hours() {
+        assert_times(
+            edit(patch(None, Some("1045"))).unwrap(),
+            "0900",
+            "1045",
+            1.75,
+        );
+    }
+
+    #[test]
+    fn start_and_end_edit_recalculates_hours() {
+        assert_times(
+            edit(patch(Some("1300"), Some("1420"))).unwrap(),
+            "1300",
+            "1420",
+            80.0 / 60.0,
+        );
+    }
+
+    #[test]
+    fn hours_edit_moves_end() {
+        assert_times(
+            edit(patch_hours(None, None, 2.5)).unwrap(),
+            "0900",
+            "1130",
+            2.5,
+        );
+    }
+
+    #[test]
+    fn hours_and_start_edit_moves_end() {
+        assert_times(
+            edit(patch_hours(Some("1000"), None, 2.0)).unwrap(),
+            "1000",
+            "1200",
+            2.0,
+        );
+    }
+
+    #[test]
+    fn hours_and_end_edit_moves_start() {
+        assert_times(
+            edit(patch_hours(None, Some("1200"), 2.0)).unwrap(),
+            "1000",
+            "1200",
+            2.0,
+        );
+    }
+
+    #[test]
+    fn hours_without_start_moves_start_back_from_end() {
+        let mut store = store_with_entry();
+        store.entries[0].start_time = None;
+        apply_patch(&mut store, 1, patch_hours(None, None, 2.0)).unwrap();
+        let e = &store.entries[0];
+        assert_eq!(e.start_time.as_deref(), Some("0800"));
+        assert_eq!(e.end_time.as_deref(), Some("1000"));
+    }
+
+    #[test]
+    fn hours_round_to_whole_minutes() {
+        // 1.33 h = 79.8 min -> 80 min, and the stored hours match the times.
+        assert_times(
+            edit(patch_hours(None, None, 1.33)).unwrap(),
+            "0900",
+            "1020",
+            80.0 / 60.0,
+        );
+    }
+
+    #[test]
+    fn all_three_agreeing_is_accepted() {
+        assert_times(
+            edit(patch_hours(Some("0900"), Some("1130"), 2.5)).unwrap(),
+            "0900",
+            "1130",
+            2.5,
+        );
+    }
+
+    #[test]
+    fn all_three_disagreeing_is_rejected() {
+        assert!(edit(patch_hours(Some("0900"), Some("1100"), 3.0)).is_err());
+    }
+
+    #[test]
+    fn end_before_start_is_rejected() {
+        assert!(edit(patch(None, Some("0800"))).is_err());
+        assert!(edit(patch(Some("1000"), None)).is_err());
+    }
+
+    #[test]
+    fn hours_past_midnight_is_rejected() {
+        assert!(edit(patch_hours(Some("2300"), None, 2.0)).is_err());
+        assert!(edit(patch_hours(None, Some("0100"), 2.0)).is_err());
+    }
+
+    #[test]
+    fn bad_hours_are_rejected() {
+        assert!(edit(patch_hours(None, None, 0.0)).is_err());
+        assert!(edit(patch_hours(None, None, -1.0)).is_err());
+        assert!(edit(patch_hours(None, None, 0.005)).is_err());
+        assert!(edit(patch_hours(None, None, 24.0)).is_err());
+        assert!(edit(patch_hours(None, None, f32::NAN)).is_err());
+    }
+
+    #[test]
+    fn rejected_edit_leaves_entry_untouched() {
+        let mut store = store_with_entry();
+        let mut p = patch_hours(Some("0900"), Some("1100"), 3.0);
+        p.description = Some("changed".into());
+        assert!(apply_patch(&mut store, 1, p).is_err());
+        let e = &store.entries[0];
+        assert_eq!(e.start_time.as_deref(), Some("0900"));
+        assert_eq!(e.end_time.as_deref(), Some("1000"));
+        assert_eq!(e.hours, 1.0);
+        assert_eq!(e.description, "Task");
+    }
+
+    #[test]
+    fn description_only_edit_keeps_times() {
+        let mut store = store_with_entry();
+        let p = PendingPatch {
+            description: Some("new".into()),
+            ..Default::default()
+        };
+        apply_patch(&mut store, 1, p).unwrap();
+        let e = &store.entries[0];
+        assert_eq!(e.description, "new");
+        assert_eq!(e.hours, 1.0);
+        assert_eq!(e.end_time.as_deref(), Some("1000"));
     }
 }
