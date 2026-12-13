@@ -57,26 +57,25 @@ async fn show_summary() -> Result<()> {
     }
 
     let rows = fetch_summary(&cfg, active_date).await;
-    let mut grand_total = 0.0f32;
-    let mut current_code = String::new();
+    if rows.is_empty() {
+        println!("{} No clocks linked to a project.", "–".dimmed());
+        return Ok(());
+    }
+    // One line per clock, no grand total: clocks can mirror each other
+    // (Clockify syncs from Jira), so adding them up would count time twice.
     for row in &rows {
-        if row.project_code != current_code {
-            current_code = row.project_code.clone();
-            println!("[{}] {}", row.project_code.bold(), row.project_name);
-        }
+        let projects = row.project_codes.join(", ");
         match &row.hours {
-            Ok(h) => {
-                grand_total += *h;
-                println!("  {:<16} {:.1}h", row.clock_id, h);
-            }
-            Err(e) => {
-                println!("  {} {}: {}", "!".yellow(), row.clock_id, e);
-            }
+            Ok(h) => println!(
+                "  {} {:>6}  {}",
+                format!("{:<16}", row.clock_id).bold(),
+                format!("{h:.2}h"),
+                projects.dimmed()
+            ),
+            Err(e) => println!("  {} {}: {}", "!".yellow(), row.clock_id, e),
         }
     }
-
     println!("{}", "─".repeat(40));
-    println!("Total: {:.1}h", grand_total);
 
     Ok(())
 }

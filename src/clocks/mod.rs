@@ -25,7 +25,8 @@ pub struct TimeEntry {
 #[async_trait]
 pub trait Clock: Send + Sync {
     async fn log_time(&self, entry: &TimeEntry) -> Result<()>;
-    async fn get_logged_time(&self, task_id: &str, date: NaiveDate) -> Result<f32>;
+    /// Hours the authenticated user logged on `date`, across all their work on this clock.
+    async fn get_logged_time(&self, date: NaiveDate) -> Result<f32>;
     fn platform_name(&self) -> &str;
 }
 

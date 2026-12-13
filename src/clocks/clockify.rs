@@ -218,7 +218,7 @@ impl Clock for ClockifyClock {
         Ok(())
     }
 
-    async fn get_logged_time(&self, _task_id: &str, date: NaiveDate) -> Result<f32> {
+    async fn get_logged_time(&self, date: NaiveDate) -> Result<f32> {
         let workspace_id = self.get_workspace_id().await?;
         let user_id = self.get_user_id().await?;
 

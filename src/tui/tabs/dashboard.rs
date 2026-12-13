@@ -98,7 +98,7 @@ fn draw_summary_table(frame: &mut Frame, app: &App, area: Rect) {
 
     if app.dashboard.summary_rows.is_empty() && !app.dashboard.summary_loading {
         let para = Paragraph::new(Line::from(Span::styled(
-            "No projects or clocks configured.",
+            "No clocks linked to a project.",
             Style::default().fg(Color::DarkGray),
         )))
         .alignment(Alignment::Center);
@@ -107,69 +107,37 @@ fn draw_summary_table(frame: &mut Frame, app: &App, area: Rect) {
     }
 
     let header = Row::new(vec![
-        Cell::from("Project").style(Style::default().add_modifier(Modifier::BOLD)),
         Cell::from("Clock").style(Style::default().add_modifier(Modifier::BOLD)),
+        Cell::from("Projects").style(Style::default().add_modifier(Modifier::BOLD)),
         Cell::from("Hours").style(Style::default().add_modifier(Modifier::BOLD)),
     ]);
 
-    let mut total = 0.0f32;
     let rows: Vec<Row> = app
         .dashboard
         .summary_rows
         .iter()
         .map(|r| {
             let hours_cell = match &r.hours {
-                Ok(h) => {
-                    total += *h;
-                    Cell::from(format!("{:.1}h", h)).style(Style::default().fg(Color::Yellow))
-                }
+                Ok(h) => Cell::from(format!("{:.2}h", h)).style(Style::default().fg(Color::Yellow)),
                 Err(e) => Cell::from(e.clone()).style(Style::default().fg(Color::Red)),
             };
-            let project = if r.project_name.is_empty() {
-                r.project_code.clone()
-            } else {
-                format!("{} — {}", r.project_code, r.project_name)
-            };
             Row::new(vec![
-                Cell::from(project),
                 Cell::from(r.clock_id.clone()),
+                Cell::from(r.project_codes.join(", ")),
                 hours_cell,
             ])
         })
         .collect();
 
     let widths = [
-        Constraint::Percentage(50),
         Constraint::Percentage(30),
+        Constraint::Percentage(50),
         Constraint::Percentage(20),
     ];
     let table = Table::new(rows, widths).header(header);
 
-    let table_area = Rect {
-        x: inner.x,
-        y: inner.y,
-        width: inner.width,
-        height: inner.height.saturating_sub(2),
-    };
-    frame.render_widget(table, table_area);
-
-    let total_line = Line::from(vec![
-        Span::styled("Total: ", Style::default().add_modifier(Modifier::BOLD)),
-        Span::styled(
-            format!("{:.1}h", total),
-            Style::default()
-                .fg(Color::Yellow)
-                .add_modifier(Modifier::BOLD),
-        ),
-    ]);
-    let total_area = Rect {
-        x: inner.x,
-        y: inner.y + inner.height.saturating_sub(1),
-        width: inner.width,
-        height: 1,
-    };
-    let total_para = Paragraph::new(total_line).alignment(Alignment::Right);
-    frame.render_widget(total_para, total_area);
+    // No grand total: clocks can mirror each other (Clockify syncs from Jira).
+    frame.render_widget(table, inner);
 }
 
 fn draw_hint_row(frame: &mut Frame, area: Rect) {
