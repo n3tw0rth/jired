@@ -66,7 +66,12 @@ pub fn hhmm_diff_hours(start: &str, stop: &str) -> Result<f32> {
     let stop_mins = hhmm_to_minutes(stop)
         .ok_or_else(|| KlockError::SessionError(format!("Invalid stop time '{stop}'.")))?;
 
-    if stop_mins <= start_mins {
+    if stop_mins == start_mins {
+        return Err(KlockError::SessionError(format!(
+            "Start and stop are both {start}: under 1 minute, which Jira rejects. Stop at a later time."
+        )));
+    }
+    if stop_mins < start_mins {
         return Err(KlockError::SessionError(
             "Stop time must be after start time.".to_string(),
         ));
@@ -104,6 +109,17 @@ mod tests {
     #[test]
     fn diff_rejects_backwards() {
         assert!(hhmm_diff_hours("1100", "0900").is_err());
+    }
+
+    #[test]
+    fn diff_rejects_same_minute() {
+        let err = hhmm_diff_hours("0915", "0915").unwrap_err().to_string();
+        assert!(err.contains("under 1 minute"), "{err}");
+    }
+
+    #[test]
+    fn diff_accepts_one_minute() {
+        assert!((hhmm_diff_hours("0915", "0916").unwrap() - 1.0 / 60.0).abs() < 1e-6);
     }
 
     #[test]

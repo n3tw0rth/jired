@@ -164,6 +164,12 @@ mod tests {
     }
 
     #[test]
+    fn entry_rejects_stop_in_the_start_minute() {
+        // started_at is 09:15, so stopping at 0915 is under a minute.
+        assert!(build_pending_entry(&session(None), &project(), "0915").is_err());
+    }
+
+    #[test]
     fn entry_stores_override_start() {
         let entry = build_pending_entry(&session(Some("0800")), &project(), "0930").unwrap();
         assert_eq!(entry.start_time.as_deref(), Some("0800"));
