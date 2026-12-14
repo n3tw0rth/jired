@@ -180,7 +180,7 @@ async fn push_pending(req_id: u64) -> ServiceResult {
             }
         }
     };
-    let report = svc::pending::push_all(&cfg, &mut store).await;
+    let report = svc::pending::push_all(&cfg, &mut store, None).await;
     if let Err(e) = config::save_pending(&store) {
         return ServiceResult::Error {
             req_id,

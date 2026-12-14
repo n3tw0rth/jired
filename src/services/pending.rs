@@ -1,3 +1,5 @@
+use chrono::NaiveDate;
+
 use crate::boards::RemoteTask;
 use crate::clocks::{build_clock, TimeEntry};
 use crate::config::models::{AppConfig, PendingEntry, PendingStore};
@@ -179,13 +181,23 @@ pub fn remove(store: &mut PendingStore, idx: u32) -> Result<()> {
     Ok(())
 }
 
-pub async fn push_all(cfg: &AppConfig, store: &mut PendingStore) -> PushReport {
+/// Pushes pending entries to their clocks. With `date`, only entries on that date; the
+/// rest stay in the store unchanged.
+pub async fn push_all(
+    cfg: &AppConfig,
+    store: &mut PendingStore,
+    date: Option<NaiveDate>,
+) -> PushReport {
     let next_idx = store.next_idx;
     let entries = std::mem::take(&mut store.entries);
     let mut remaining = Vec::new();
     let mut report = PushReport::default();
 
     for mut entry in entries.into_iter() {
+        if date.is_some_and(|d| entry.date != d) {
+            remaining.push(entry);
+            continue;
+        }
         let to_push: Vec<String> = entry
             .clock_ids
             .iter()
@@ -248,7 +260,6 @@ pub async fn push_all(cfg: &AppConfig, store: &mut PendingStore) -> PushReport {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::NaiveDate;
 
     fn store_with_entry() -> PendingStore {
         PendingStore {
@@ -556,5 +567,68 @@ mod tests {
         assert_eq!(e.description, "new");
         assert_eq!(e.hours, 1.0);
         assert_eq!(e.end_time.as_deref(), Some("1000"));
+    }
+
+    fn on(idx: u32, day: u32, pushed: &[&str]) -> PendingEntry {
+        PendingEntry {
+            idx,
+            date: NaiveDate::from_ymd_opt(2026, 12, day).unwrap(),
+            pushed_clock_ids: pushed.iter().map(|c| c.to_string()).collect(),
+            ..store_with_entry().entries.remove(0)
+        }
+    }
+
+    // No network: entries are either already pushed to every clock or point at a clock
+    // missing from the config, so push_all never builds a real clock.
+    #[tokio::test]
+    async fn push_with_date_leaves_other_dates_alone() {
+        let mut store = PendingStore {
+            next_idx: 4,
+            entries: vec![on(1, 8, &[]), on(2, 9, &["jira"]), on(3, 8, &["jira"])],
+        };
+        let report = push_all(
+            &AppConfig::default(),
+            &mut store,
+            Some(NaiveDate::from_ymd_opt(2026, 12, 9).unwrap()),
+        )
+        .await;
+        assert_eq!(report.fully, 1);
+        assert_eq!(report.partial, 0);
+        assert!(report.errors.is_empty());
+        let left: Vec<u32> = store.entries.iter().map(|e| e.idx).collect();
+        assert_eq!(left, vec![1, 3]);
+        assert!(store.entries[0].pushed_clock_ids.is_empty());
+        assert_eq!(store.next_idx, 4);
+    }
+
+    #[tokio::test]
+    async fn push_with_date_reports_errors_only_for_that_date() {
+        let mut store = PendingStore {
+            next_idx: 3,
+            entries: vec![on(1, 8, &[]), on(2, 9, &[])],
+        };
+        let report = push_all(
+            &AppConfig::default(),
+            &mut store,
+            Some(NaiveDate::from_ymd_opt(2026, 12, 8).unwrap()),
+        )
+        .await;
+        assert_eq!(report.fully, 0);
+        assert_eq!(report.partial, 1);
+        assert_eq!(report.errors.len(), 1);
+        assert_eq!(report.errors[0].0, 1);
+        let left: Vec<u32> = store.entries.iter().map(|e| e.idx).collect();
+        assert_eq!(left, vec![1, 2]);
+    }
+
+    #[tokio::test]
+    async fn push_without_date_takes_every_date() {
+        let mut store = PendingStore {
+            next_idx: 3,
+            entries: vec![on(1, 8, &["jira"]), on(2, 9, &["jira"])],
+        };
+        let report = push_all(&AppConfig::default(), &mut store, None).await;
+        assert_eq!(report.fully, 2);
+        assert!(store.entries.is_empty());
     }
 }

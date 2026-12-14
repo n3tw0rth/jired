@@ -102,11 +102,14 @@ pub enum PendingAction {
     },
     /// Remove a pending entry by its index
     Remove { idx: u32 },
-    /// Push all pending entries to their clocks
+    /// Push pending entries to their clocks (all dates unless --date)
     Push {
         /// Skip confirmation prompt
         #[arg(long, short)]
         yes: bool,
+        /// Only entries on this date (YYYY-MM-DD); the rest stay pending
+        #[arg(long, value_parser = date_arg)]
+        date: Option<NaiveDate>,
     },
 }
 
@@ -175,6 +178,23 @@ mod tests {
             Some("")
         );
         assert_eq!(edit_task(&["pending", "edit", "3", "--hours", "1"]), None);
+    }
+
+    #[test]
+    fn pending_push_takes_a_date() {
+        match parse(&["pending", "push", "--date", "2026-12-08", "-y"])
+            .unwrap()
+            .command
+        {
+            Some(Commands::Pending {
+                action: Some(PendingAction::Push { yes, date }),
+            }) => {
+                assert!(yes);
+                assert_eq!(date, NaiveDate::from_ymd_opt(2026, 12, 8));
+            }
+            _ => panic!("expected `pending push`"),
+        }
+        assert!(parse(&["pending", "push", "--date", "2026-12-32"]).is_err());
     }
 
     #[test]

@@ -27,7 +27,7 @@ pub async fn handle(action: Option<PendingAction>) -> Result<()> {
             task,
         } => edit(idx, hours, start, end, description, task).await,
         PendingAction::Remove { idx } => remove(idx),
-        PendingAction::Push { yes } => push(yes).await,
+        PendingAction::Push { yes, date } => push(yes, date).await,
     }
 }
 
@@ -218,25 +218,43 @@ fn remove(idx: u32) -> Result<()> {
     Ok(())
 }
 
-async fn push(skip_confirm: bool) -> Result<()> {
+async fn push(skip_confirm: bool, date: Option<NaiveDate>) -> Result<()> {
     let mut store = config::load_pending()?;
-    if store.entries.is_empty() {
-        println!("{} No pending entries to push.", "–".dimmed());
+    let count = store
+        .entries
+        .iter()
+        .filter(|e| date.is_none_or(|d| e.date == d))
+        .count();
+    if count == 0 {
+        match date {
+            Some(d) => println!("{} No pending entries on {d} to push.", "–".dimmed()),
+            None => println!("{} No pending entries to push.", "–".dimmed()),
+        }
         return Ok(());
     }
 
     let cfg = config::load_config()?;
-    println!(
-        "About to push {} pending entr{}.",
-        store.entries.len(),
-        if store.entries.len() == 1 { "y" } else { "ies" }
-    );
+    let entries = |n: usize| if n == 1 { "entry" } else { "entries" };
+    match date {
+        Some(d) => {
+            let others = store.entries.len() - count;
+            print!("About to push {count} pending {} on {d}.", entries(count));
+            if others > 0 {
+                print!(
+                    " {others} on other dates {} pending.",
+                    if others == 1 { "stays" } else { "stay" }
+                );
+            }
+            println!();
+        }
+        None => println!("About to push {count} pending {}.", entries(count)),
+    }
     if !skip_confirm && !prompt_confirm("Proceed?")? {
         println!("{} Cancelled.", "–".dimmed());
         return Ok(());
     }
 
-    let report = push_all(&cfg, &mut store).await;
+    let report = push_all(&cfg, &mut store, date).await;
     config::save_pending(&store)?;
 
     for (idx, msg) in &report.errors {
