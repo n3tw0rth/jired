@@ -1,3 +1,4 @@
+use crate::boards::RemoteTask;
 use crate::clocks::{build_clock, TimeEntry};
 use crate::config::models::{AppConfig, PendingEntry, PendingStore};
 use crate::error::{KlockError, Result};
@@ -11,6 +12,8 @@ pub struct PendingPatch {
     pub start: Option<String>,
     pub end: Option<String>,
     pub description: Option<String>,
+    /// New ticket, picked from a board search.
+    pub task: Option<RemoteTask>,
 }
 
 #[derive(Debug, Default)]
@@ -46,6 +49,16 @@ pub fn apply_patch(store: &mut PendingStore, idx: u32, patch: PendingPatch) -> R
     entry.start_time = times.start;
     entry.end_time = times.end;
     entry.hours = times.hours;
+    if let Some(task) = patch.task {
+        // `stop` sets the description to the ticket title. If it is still that, it follows
+        // the new ticket; a description the user wrote stays.
+        if entry.description == entry.task_title {
+            entry.description = task.title.clone();
+        }
+        entry.task_id = task.id;
+        entry.task_key = Some(task.key);
+        entry.task_title = task.title;
+    }
     if let Some(d) = patch.description {
         entry.description = d;
     }
@@ -450,6 +463,84 @@ mod tests {
         assert_eq!(e.start_time.as_deref(), Some("0900"));
         assert_eq!(e.end_time.as_deref(), Some("1000"));
         assert_eq!(e.hours, 1.0);
+        assert_eq!(e.description, "Task");
+    }
+
+    fn new_task() -> RemoteTask {
+        RemoteTask {
+            id: "10002".into(),
+            key: "JP-2".into(),
+            title: "Other task".into(),
+            status: "In Progress".into(),
+            assignee: None,
+        }
+    }
+
+    fn task_patch() -> PendingPatch {
+        PendingPatch {
+            task: Some(new_task()),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn task_edit_changes_ticket_and_keeps_times() {
+        let mut store = store_with_entry();
+        apply_patch(&mut store, 1, task_patch()).unwrap();
+        let e = &store.entries[0];
+        assert_eq!(e.task_id, "10002");
+        assert_eq!(e.task_key.as_deref(), Some("JP-2"));
+        assert_eq!(e.task_title, "Other task");
+        assert_eq!(e.start_time.as_deref(), Some("0900"));
+        assert_eq!(e.end_time.as_deref(), Some("1000"));
+        assert_eq!(e.hours, 1.0);
+    }
+
+    #[test]
+    fn task_edit_updates_description_left_as_old_title() {
+        let mut store = store_with_entry();
+        apply_patch(&mut store, 1, task_patch()).unwrap();
+        assert_eq!(store.entries[0].description, "Other task");
+    }
+
+    #[test]
+    fn task_edit_keeps_custom_description() {
+        let mut store = store_with_entry();
+        store.entries[0].description = "Code review".into();
+        apply_patch(&mut store, 1, task_patch()).unwrap();
+        assert_eq!(store.entries[0].description, "Code review");
+    }
+
+    #[test]
+    fn task_edit_with_description_uses_given_description() {
+        let mut store = store_with_entry();
+        let p = PendingPatch {
+            description: Some("Pairing".into()),
+            ..task_patch()
+        };
+        apply_patch(&mut store, 1, p).unwrap();
+        assert_eq!(store.entries[0].description, "Pairing");
+        assert_eq!(store.entries[0].task_key.as_deref(), Some("JP-2"));
+    }
+
+    #[test]
+    fn task_edit_rejected_after_partial_push() {
+        let mut store = store_with_entry();
+        store.entries[0].pushed_clock_ids = vec!["jira".into()];
+        assert!(apply_patch(&mut store, 1, task_patch()).is_err());
+        assert_eq!(store.entries[0].task_key.as_deref(), Some("JP-1"));
+    }
+
+    #[test]
+    fn rejected_task_edit_leaves_ticket_untouched() {
+        let mut store = store_with_entry();
+        let p = PendingPatch {
+            end: Some("0800".into()),
+            ..task_patch()
+        };
+        assert!(apply_patch(&mut store, 1, p).is_err());
+        let e = &store.entries[0];
+        assert_eq!(e.task_key.as_deref(), Some("JP-1"));
         assert_eq!(e.description, "Task");
     }
 

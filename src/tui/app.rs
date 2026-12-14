@@ -688,6 +688,7 @@ impl App {
                     start: (start_s != fields.initial_start).then_some(start_s),
                     end: (end_s != fields.initial_end).then_some(end_s),
                     description: Some(desc_s),
+                    task: None,
                 };
                 self.modals.pop();
                 let req_id = self.issue_req(InflightKind::EditPending);

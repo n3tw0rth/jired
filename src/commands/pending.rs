@@ -8,10 +8,11 @@ use crate::cli::PendingAction;
 use crate::clocks::{build_clock, Clock};
 use crate::config;
 use crate::config::models::AppConfig;
-use crate::error::Result;
+use crate::error::{KlockError, Result};
 use crate::services::audit::{audit, clocks_of, entry_minutes, unpushed_minutes};
 use crate::services::pending::{apply_patch, push_all, remove as remove_entry, PendingPatch};
-use crate::session::prompt_confirm;
+use crate::services::sessions::{perform_search_tasks, resolve_project};
+use crate::session::{fuzzy_select, prompt_confirm, prompt_text};
 use crate::utils::time::format_minutes;
 
 pub async fn handle(action: Option<PendingAction>) -> Result<()> {
@@ -23,7 +24,8 @@ pub async fn handle(action: Option<PendingAction>) -> Result<()> {
             start,
             end,
             description,
-        } => edit(idx, hours, start, end, description),
+            task,
+        } => edit(idx, hours, start, end, description, task).await,
         PendingAction::Remove { idx } => remove(idx),
         PendingAction::Push { yes } => push(yes).await,
     }
@@ -141,26 +143,70 @@ impl ClockCache {
     }
 }
 
-fn edit(
+async fn edit(
     idx: u32,
     hours: Option<f32>,
     start: Option<String>,
     end: Option<String>,
     description: Option<String>,
+    task_query: Option<String>,
 ) -> Result<()> {
     let mut store = config::load_pending()?;
-    apply_patch(
-        &mut store,
-        idx,
-        PendingPatch {
-            hours,
-            start,
-            end,
-            description,
-        },
-    )?;
+    let mut patch = PendingPatch {
+        hours,
+        start,
+        end,
+        description,
+        task: None,
+    };
+
+    let mut old_key = None;
+    if let Some(query) = task_query {
+        // Check the rest of the edit first, so a bad edit fails before the board search.
+        apply_patch(&mut store.clone(), idx, patch.clone())?;
+        let entry = store
+            .entries
+            .iter()
+            .find(|e| e.idx == idx)
+            .expect("apply_patch found the entry");
+        old_key = Some(
+            entry
+                .task_key
+                .clone()
+                .unwrap_or_else(|| entry.task_id.clone()),
+        );
+
+        let cfg = config::load_config()?;
+        let project = resolve_project(&cfg, &entry.project_code)?;
+        let query = if query.trim().is_empty() {
+            prompt_text("Search tasks:", None)?
+        } else {
+            query
+        };
+        let tasks = perform_search_tasks(&cfg, project, &query).await?;
+        if tasks.is_empty() {
+            return Err(KlockError::NotFound(format!(
+                "No tasks found for '{query}'"
+            )));
+        }
+        patch.task = Some(fuzzy_select(
+            tasks,
+            |t| format!("[{}] {} ({})", t.key, t.title, t.status),
+            "Select task:",
+        )?);
+    }
+
+    apply_patch(&mut store, idx, patch)?;
     config::save_pending(&store)?;
     println!("{} Updated pending #{}", "✓".green(), idx);
+    if let (Some(old), Some(e)) = (old_key, store.entries.iter().find(|e| e.idx == idx)) {
+        println!(
+            "      [{}] → [{}] {}",
+            old,
+            e.task_key.as_deref().unwrap_or(&e.task_id).bold(),
+            e.task_title
+        );
+    }
     Ok(())
 }
 

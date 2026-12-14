@@ -96,6 +96,9 @@ pub enum PendingAction {
         /// Override description (the [KEY] prefix is added on push)
         #[arg(long)]
         description: Option<String>,
+        /// Pick a different ticket from the entry's project board. Without QUERY, asks for one
+        #[arg(long, value_name = "QUERY", num_args = 0..=1, default_missing_value = "")]
+        task: Option<String>,
     },
     /// Remove a pending entry by its index
     Remove { idx: u32 },
@@ -146,6 +149,32 @@ mod tests {
         assert!(parse(&["pending", "list", "--date", "2026-13-01"]).is_err());
         assert!(parse(&["pending", "list", "--date", "08-12-2026"]).is_err());
         assert!(parse(&["pending", "list", "--date", ""]).is_err());
+    }
+
+    fn edit_task(args: &[&str]) -> Option<String> {
+        match parse(args).unwrap().command {
+            Some(Commands::Pending {
+                action: Some(PendingAction::Edit { task, .. }),
+            }) => task,
+            _ => panic!("expected `pending edit`"),
+        }
+    }
+
+    #[test]
+    fn pending_edit_task_query_is_optional() {
+        assert_eq!(
+            edit_task(&["pending", "edit", "3", "--task", "login bug"]).as_deref(),
+            Some("login bug")
+        );
+        assert_eq!(
+            edit_task(&["pending", "edit", "3", "--task"]).as_deref(),
+            Some("")
+        );
+        assert_eq!(
+            edit_task(&["pending", "edit", "3", "--task", "--hours", "1"]).as_deref(),
+            Some("")
+        );
+        assert_eq!(edit_task(&["pending", "edit", "3", "--hours", "1"]), None);
     }
 
     #[test]
