@@ -1,6 +1,8 @@
 use clap::{Parser, Subcommand};
 
-use crate::utils::time::hhmm_arg;
+use chrono::NaiveDate;
+
+use crate::utils::time::{date_arg, hhmm_arg};
 
 #[derive(Parser)]
 #[command(
@@ -62,7 +64,7 @@ pub enum Commands {
         #[arg(long)]
         summary: bool,
     },
-    /// Manage pending Clockify entries queued by `stop`
+    /// Manage pending entries queued by `stop`
     Pending {
         #[command(subcommand)]
         action: Option<PendingAction>,
@@ -71,8 +73,13 @@ pub enum Commands {
 
 #[derive(Subcommand)]
 pub enum PendingAction {
-    /// List pending entries (default if no action)
-    List,
+    /// Audit pending entries by date: totals, overlaps, gaps, time already on each clock
+    /// (default if no action)
+    List {
+        /// Only this date (YYYY-MM-DD)
+        #[arg(long, value_parser = date_arg)]
+        date: Option<NaiveDate>,
+    },
     /// Edit a pending entry by its index
     Edit {
         /// Pending entry index (see `pending list`)
@@ -92,7 +99,7 @@ pub enum PendingAction {
     },
     /// Remove a pending entry by its index
     Remove { idx: u32 },
-    /// Push all pending entries to Clockify
+    /// Push all pending entries to their clocks
     Push {
         /// Skip confirmation prompt
         #[arg(long, short)]
@@ -106,4 +113,46 @@ pub enum AuthAction {
     Login,
     /// Log out from a board or clock integration
     Logout,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(args: &[&str]) -> Result<Cli, clap::Error> {
+        Cli::try_parse_from(std::iter::once("klock").chain(args.iter().copied()))
+    }
+
+    fn list_date(args: &[&str]) -> Option<NaiveDate> {
+        match parse(args).unwrap().command {
+            Some(Commands::Pending {
+                action: Some(PendingAction::List { date }),
+            }) => date,
+            _ => panic!("expected `pending list`"),
+        }
+    }
+
+    #[test]
+    fn pending_list_takes_a_date() {
+        assert_eq!(
+            list_date(&["pending", "list", "--date", "2026-12-08"]),
+            NaiveDate::from_ymd_opt(2026, 12, 8)
+        );
+        assert_eq!(list_date(&["pending", "list"]), None);
+    }
+
+    #[test]
+    fn pending_list_rejects_bad_dates() {
+        assert!(parse(&["pending", "list", "--date", "2026-13-01"]).is_err());
+        assert!(parse(&["pending", "list", "--date", "08-12-2026"]).is_err());
+        assert!(parse(&["pending", "list", "--date", ""]).is_err());
+    }
+
+    #[test]
+    fn bare_pending_has_no_action() {
+        assert!(matches!(
+            parse(&["pending"]).unwrap().command,
+            Some(Commands::Pending { action: None })
+        ));
+    }
 }

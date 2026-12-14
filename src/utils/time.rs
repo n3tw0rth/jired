@@ -40,6 +40,12 @@ pub fn hhmm_arg(input: &str) -> std::result::Result<String, String> {
     parse_hhmm(input).map_err(|_| "expected HHMM (e.g. 0930) or 'now'".to_string())
 }
 
+/// clap value parser for YYYY-MM-DD flags.
+pub fn date_arg(input: &str) -> std::result::Result<chrono::NaiveDate, String> {
+    chrono::NaiveDate::parse_from_str(input.trim(), "%Y-%m-%d")
+        .map_err(|_| "expected a date as YYYY-MM-DD (e.g. 2026-12-08)".to_string())
+}
+
 /// Minutes since midnight for a valid HHMM string.
 pub fn hhmm_to_minutes(s: &str) -> Option<u32> {
     if s.len() != 4 || !s.chars().all(|c| c.is_ascii_digit()) {
@@ -179,6 +185,17 @@ mod tests {
         assert_eq!(hhmm_to_minutes("930"), None);
         assert_eq!(hhmm_to_minutes("+930"), None);
         assert_eq!(hhmm_to_minutes("now"), None);
+    }
+
+    #[test]
+    fn date_arg_parses_iso_dates() {
+        assert_eq!(
+            date_arg("2026-12-08").unwrap(),
+            chrono::NaiveDate::from_ymd_opt(2026, 12, 8).unwrap()
+        );
+        assert!(date_arg("2026-02-30").is_err());
+        assert!(date_arg("12/08/2026").is_err());
+        assert!(date_arg("").is_err());
     }
 
     #[test]

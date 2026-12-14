@@ -1,14 +1,22 @@
 use colored::Colorize;
 
+use std::collections::HashMap;
+
+use chrono::NaiveDate;
+
 use crate::cli::PendingAction;
+use crate::clocks::{build_clock, Clock};
 use crate::config;
+use crate::config::models::AppConfig;
 use crate::error::Result;
+use crate::services::audit::{audit, clocks_of, entry_minutes, unpushed_minutes};
 use crate::services::pending::{apply_patch, push_all, remove as remove_entry, PendingPatch};
 use crate::session::prompt_confirm;
+use crate::utils::time::format_minutes;
 
 pub async fn handle(action: Option<PendingAction>) -> Result<()> {
-    match action.unwrap_or(PendingAction::List) {
-        PendingAction::List => list(),
+    match action.unwrap_or(PendingAction::List { date: None }) {
+        PendingAction::List { date } => list(date).await,
         PendingAction::Edit {
             idx,
             hours,
@@ -36,34 +44,101 @@ fn format_clocks(entry: &config::models::PendingEntry) -> String {
         .join(", ")
 }
 
-fn list() -> Result<()> {
+async fn list(date: Option<NaiveDate>) -> Result<()> {
     let store = config::load_pending()?;
-    if store.entries.is_empty() {
-        println!("{} No pending entries.", "–".dimmed());
+    let days = audit(&store.entries, date);
+    if days.is_empty() {
+        match date {
+            Some(d) => println!("{} No pending entries on {d}.", "–".dimmed()),
+            None => println!("{} No pending entries.", "–".dimmed()),
+        }
         return Ok(());
     }
-    println!("{}", "Pending entries:".bold());
-    println!("{}", "─".repeat(72));
-    for e in &store.entries {
-        let key = e.task_key.as_deref().unwrap_or(&e.task_id);
+
+    let cfg = config::load_config()?;
+    let mut clocks = ClockCache::default();
+    for day in &days {
+        println!("{}", "─".repeat(72));
         println!(
-            "#{:<3} [{}] {} ({}h, {})",
-            e.idx,
-            key.bold(),
-            e.description,
-            format!("{:.2}", e.hours).yellow(),
-            e.date
+            "{}  {} pending in {} entr{}",
+            day.date.to_string().bold(),
+            format_minutes(day.total_minutes).yellow(),
+            day.entries.len(),
+            if day.entries.len() == 1 { "y" } else { "ies" }
         );
-        println!(
-            "      project: {} | {}→{}",
-            e.platform_project_name,
-            e.start_time.as_deref().unwrap_or("?"),
-            e.end_time.as_deref().unwrap_or("?")
-        );
-        println!("      clocks:  {}", format_clocks(e));
+        for e in &day.entries {
+            let key = e.task_key.as_deref().unwrap_or(&e.task_id);
+            println!(
+                "  #{:<3} {}-{}  {}  [{}] {}",
+                e.idx,
+                e.start_time.as_deref().unwrap_or("????"),
+                e.end_time.as_deref().unwrap_or("????"),
+                format_minutes(entry_minutes(e)).yellow(),
+                key.bold(),
+                e.description
+            );
+            println!(
+                "        {} → {}",
+                e.platform_project_name.dimmed(),
+                format_clocks(e)
+            );
+        }
+        for note in &day.notes {
+            if note.is_warning() {
+                println!("  {} {}", "!".yellow(), note.describe());
+            } else {
+                println!("  {} {}", "·".dimmed(), note.describe().dimmed());
+            }
+        }
+        for clock_id in clocks_of(&day.entries) {
+            let pending = unpushed_minutes(&day.entries, &clock_id);
+            match clocks.logged_minutes(&cfg, &clock_id, day.date).await {
+                Ok(logged) => println!(
+                    "  {} {} already logged, {} after push",
+                    format!("{clock_id}:").bold(),
+                    format_minutes(logged),
+                    format_minutes(logged + pending)
+                ),
+                Err(e) => println!(
+                    "  {} {}: couldn't read logged time: {e}",
+                    "!".yellow(),
+                    clock_id
+                ),
+            }
+        }
     }
     println!("{}", "─".repeat(72));
     Ok(())
+}
+
+/// Builds each clock once per `list`, so a clock's credential is read once.
+#[derive(Default)]
+struct ClockCache {
+    clocks: HashMap<String, std::result::Result<Box<dyn Clock>, String>>,
+}
+
+impl ClockCache {
+    async fn logged_minutes(
+        &mut self,
+        cfg: &AppConfig,
+        clock_id: &str,
+        date: NaiveDate,
+    ) -> std::result::Result<u32, String> {
+        let clock = self
+            .clocks
+            .entry(clock_id.to_string())
+            .or_insert_with(|| match cfg.clocks.iter().find(|c| c.id == clock_id) {
+                None => Err(format!("clock '{clock_id}' missing from config")),
+                Some(c) => build_clock(c).map_err(|e| e.to_string()),
+            })
+            .as_ref()
+            .map_err(Clone::clone)?;
+        let hours = clock
+            .get_logged_time(date)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok((f64::from(hours) * 60.0).round().max(0.0) as u32)
+    }
 }
 
 fn edit(
