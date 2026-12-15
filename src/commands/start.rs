@@ -53,7 +53,7 @@ pub async fn handle(
     let tasks = perform_search_tasks(&cfg, &project, &query).await?;
     if tasks.is_empty() {
         return Err(KlockError::NotFound(format!(
-            "No tasks found for '{query}'"
+            "No open tasks assigned to you match '{query}'"
         )));
     }
 
