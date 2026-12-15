@@ -186,7 +186,7 @@ async fn edit(
         let tasks = perform_search_tasks(&cfg, project, &query).await?;
         if tasks.is_empty() {
             return Err(KlockError::NotFound(format!(
-                "No tasks found for '{query}'"
+                "No open tasks assigned to you match '{query}'"
             )));
         }
         patch.task = Some(fuzzy_select(
