@@ -1,14 +1,47 @@
 use async_trait::async_trait;
-use chrono::NaiveDate;
-use reqwest::Client;
+use chrono::{DateTime, Local, NaiveDate, TimeZone, Utc};
+use reqwest::{Client, Method, RequestBuilder, Response};
 use serde::{Deserialize, Serialize};
 
-use super::{Clock, TimeEntry};
+use super::{entry_seconds, entry_start, Clock, TimeEntry};
 use crate::error::{KlockError, Result};
+
+const API: &str = "https://api.clockify.me/api/v1";
 
 pub struct ClockifyClock {
     api_key: String,
     client: Client,
+}
+
+#[derive(Serialize)]
+struct ClockifyTimeEntry {
+    start: String,
+    end: String,
+    description: String,
+    #[serde(rename = "projectId", skip_serializing_if = "Option::is_none")]
+    project_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct CreatedEntry {
+    id: String,
+}
+
+#[derive(Deserialize)]
+struct ClockifyEntry {
+    #[serde(default)]
+    id: String,
+    #[serde(rename = "timeInterval")]
+    time_interval: TimeInterval,
+}
+
+#[derive(Deserialize)]
+struct TimeInterval {
+    #[serde(default)]
+    start: Option<String>,
+    #[serde(default)]
+    end: Option<String>,
+    duration: Option<String>,
 }
 
 impl ClockifyClock {
@@ -19,25 +52,45 @@ impl ClockifyClock {
         }
     }
 
-    async fn get_workspace_id(&self) -> Result<String> {
-        let resp = self
-            .client
-            .get("https://api.clockify.me/api/v1/workspaces")
+    fn request(&self, method: Method, url: &str) -> RequestBuilder {
+        self.client
+            .request(method, url)
             .header("X-Api-Key", &self.api_key)
+    }
+
+    async fn send(&self, req: RequestBuilder, what: &str) -> Result<Response> {
+        let resp = req
             .send()
             .await
             .map_err(|e| KlockError::NetworkError(e.to_string()))?;
+        if !resp.status().is_success() {
+            return Err(KlockError::PlatformError(format!(
+                "Clockify {what} failed {}: {}",
+                resp.status(),
+                resp.text().await.unwrap_or_default()
+            )));
+        }
+        Ok(resp)
+    }
 
+    async fn json<T: serde::de::DeserializeOwned>(resp: Response) -> Result<T> {
+        resp.json()
+            .await
+            .map_err(|e| KlockError::NetworkError(e.to_string()))
+    }
+
+    async fn get_workspace_id(&self) -> Result<String> {
         #[derive(Deserialize)]
         struct Workspace {
             id: String,
         }
-
-        let workspaces: Vec<Workspace> = resp
-            .json()
-            .await
-            .map_err(|e| KlockError::NetworkError(e.to_string()))?;
-
+        let resp = self
+            .send(
+                self.request(Method::GET, &format!("{API}/workspaces")),
+                "workspaces",
+            )
+            .await?;
+        let workspaces: Vec<Workspace> = Self::json(resp).await?;
         workspaces
             .into_iter()
             .next()
@@ -45,253 +98,330 @@ impl ClockifyClock {
             .ok_or_else(|| KlockError::PlatformError("No Clockify workspaces found".to_string()))
     }
 
+    async fn get_user_id(&self) -> Result<String> {
+        #[derive(Deserialize)]
+        struct User {
+            id: String,
+        }
+        let resp = self
+            .send(self.request(Method::GET, &format!("{API}/user")), "user")
+            .await?;
+        let user: User = Self::json(resp).await?;
+        Ok(user.id)
+    }
+
     async fn find_project_id_by_name(
         &self,
         workspace_id: &str,
         name: &str,
     ) -> Result<Option<String>> {
-        let url = format!(
-            "https://api.clockify.me/api/v1/workspaces/{workspace_id}/projects?name={}&page-size=50",
-            urlencode(name)
-        );
-        let resp = self
-            .client
-            .get(&url)
-            .header("X-Api-Key", &self.api_key)
-            .send()
-            .await
-            .map_err(|e| KlockError::NetworkError(e.to_string()))?;
-
-        if !resp.status().is_success() {
-            return Err(KlockError::PlatformError(format!(
-                "Clockify project lookup failed {}",
-                resp.status()
-            )));
-        }
-
         #[derive(Deserialize)]
         struct ClockifyProject {
             id: String,
             name: String,
         }
-
-        let projects: Vec<ClockifyProject> = resp
-            .json()
-            .await
-            .map_err(|e| KlockError::NetworkError(e.to_string()))?;
-
+        let req = self
+            .request(
+                Method::GET,
+                &format!("{API}/workspaces/{workspace_id}/projects"),
+            )
+            .query(&[("name", name), ("page-size", "50")]);
+        let resp = self.send(req, "project lookup").await?;
+        let projects: Vec<ClockifyProject> = Self::json(resp).await?;
         Ok(projects
             .into_iter()
             .find(|p| p.name.eq_ignore_ascii_case(name))
             .map(|p| p.id))
     }
 
-    async fn get_user_id(&self) -> Result<String> {
-        let resp = self
-            .client
-            .get("https://api.clockify.me/api/v1/user")
-            .header("X-Api-Key", &self.api_key)
-            .send()
-            .await
-            .map_err(|e| KlockError::NetworkError(e.to_string()))?;
-
-        #[derive(Deserialize)]
-        struct User {
-            id: String,
-        }
-
-        let user: User = resp
-            .json()
-            .await
-            .map_err(|e| KlockError::NetworkError(e.to_string()))?;
-
-        Ok(user.id)
+    /// My time entries that start between `from` and `to`.
+    async fn my_entries(
+        &self,
+        workspace_id: &str,
+        from: DateTime<Utc>,
+        to: DateTime<Utc>,
+    ) -> Result<Vec<ClockifyEntry>> {
+        let user_id = self.get_user_id().await?;
+        let req = self
+            .request(
+                Method::GET,
+                &format!("{API}/workspaces/{workspace_id}/user/{user_id}/time-entries"),
+            )
+            .query(&[
+                ("start", format_utc(from)),
+                ("end", format_utc(to)),
+                ("page-size", "1000".to_string()),
+            ]);
+        let resp = self.send(req, "time entries").await?;
+        Self::json(resp).await
     }
-}
 
-#[derive(Serialize)]
-struct ClockifyTimeEntry {
-    start: String,
-    end: String,
-    description: String,
-    #[serde(rename = "projectId", skip_serializing_if = "Option::is_none")]
-    project_id: Option<String>,
-    #[serde(rename = "taskId", skip_serializing_if = "Option::is_none")]
-    task_id: Option<String>,
-}
-
-fn urlencode(s: &str) -> String {
-    s.bytes()
-        .flat_map(|b| {
-            let encoded: Vec<u8> = match b {
-                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => vec![b],
-                _ => format!("%{b:02X}").into_bytes(),
-            };
-            encoded
+    async fn body(&self, workspace_id: &str, entry: &TimeEntry) -> Result<ClockifyTimeEntry> {
+        let (start, end) = entry_interval(entry)?;
+        let project_id = match entry.project_name.as_deref() {
+            Some(name) if !name.is_empty() => {
+                self.find_project_id_by_name(workspace_id, name).await?
+            }
+            _ => None,
+        };
+        Ok(ClockifyTimeEntry {
+            start: format_utc(start),
+            end: format_utc(end),
+            description: description(entry),
+            project_id,
         })
-        .map(|b| b as char)
-        .collect()
+    }
 }
 
 #[async_trait]
 impl Clock for ClockifyClock {
-    async fn log_time(&self, entry: &TimeEntry) -> Result<()> {
+    async fn log_time(&self, entry: &TimeEntry) -> Result<String> {
         let workspace_id = self.get_workspace_id().await?;
+        let body = self.body(&workspace_id, entry).await?;
+        let req = self
+            .request(
+                Method::POST,
+                &format!("{API}/workspaces/{workspace_id}/time-entries"),
+            )
+            .json(&body);
+        let resp = self.send(req, "create entry").await?;
+        let created: CreatedEntry = Self::json(resp).await.map_err(|e| {
+            KlockError::PlatformError(format!(
+                "Clockify created the entry but its ID could not be read ({e}). Check Clockify before pushing again."
+            ))
+        })?;
+        Ok(created.id)
+    }
 
-        let start_h = entry
-            .start_time
-            .as_deref()
-            .and_then(|t| t.get(0..2))
-            .and_then(|h| h.parse::<u32>().ok())
-            .unwrap_or(9);
-        let start_m = entry
-            .start_time
-            .as_deref()
-            .and_then(|t| t.get(2..4))
-            .and_then(|m| m.parse::<u32>().ok())
-            .unwrap_or(0);
-        let end_h = entry
-            .end_time
-            .as_deref()
-            .and_then(|t| t.get(0..2))
-            .and_then(|h| h.parse::<u32>().ok())
-            .unwrap_or_else(|| start_h + (entry.hours as u32));
-        let end_m = entry
-            .end_time
-            .as_deref()
-            .and_then(|t| t.get(2..4))
-            .and_then(|m| m.parse::<u32>().ok())
-            .unwrap_or(start_m);
+    async fn find_existing(&self, entry: &TimeEntry) -> Result<Option<String>> {
+        let (start, end) = entry_interval(entry)?;
+        let workspace_id = self.get_workspace_id().await?;
+        let window = chrono::Duration::hours(1);
+        let entries = self
+            .my_entries(&workspace_id, start - window, start + window)
+            .await?;
+        Ok(matching_entry(&entries, start, end))
+    }
 
-        let start = format!(
-            "{}T{:02}:{:02}:00Z",
-            entry.date.format("%Y-%m-%d"),
-            start_h,
-            start_m
+    async fn update_time(&self, remote_id: &str, entry: &TimeEntry) -> Result<()> {
+        let workspace_id = self.get_workspace_id().await?;
+        let body = self.body(&workspace_id, entry).await?;
+        let req = self
+            .request(
+                Method::PUT,
+                &format!("{API}/workspaces/{workspace_id}/time-entries/{remote_id}"),
+            )
+            .json(&body);
+        self.send(req, "update entry").await.map(drop)
+    }
+
+    async fn delete_time(&self, remote_id: &str, _entry: &TimeEntry) -> Result<()> {
+        let workspace_id = self.get_workspace_id().await?;
+        let req = self.request(
+            Method::DELETE,
+            &format!("{API}/workspaces/{workspace_id}/time-entries/{remote_id}"),
         );
-        let end = format!(
-            "{}T{:02}:{:02}:00Z",
-            entry.date.format("%Y-%m-%d"),
-            end_h,
-            end_m
-        );
-
-        let description = match entry.issue_key.as_deref() {
-            Some(key) if !entry.description.starts_with(&format!("[{key}]")) => {
-                format!("[{key}] {}", entry.description)
-            }
-            _ => entry.description.clone(),
-        };
-
-        let project_id = match entry.project_name.as_deref() {
-            Some(name) if !name.is_empty() => {
-                self.find_project_id_by_name(&workspace_id, name).await?
-            }
-            _ => None,
-        };
-
-        let body = ClockifyTimeEntry {
-            start,
-            end,
-            description,
-            project_id,
-            task_id: None,
-        };
-
-        let url = format!("https://api.clockify.me/api/v1/workspaces/{workspace_id}/time-entries");
-        let resp = self
-            .client
-            .post(&url)
-            .header("X-Api-Key", &self.api_key)
-            .json(&body)
-            .send()
-            .await
-            .map_err(|e| KlockError::NetworkError(e.to_string()))?;
-
-        if !resp.status().is_success() {
-            return Err(KlockError::PlatformError(format!(
-                "Clockify returned {}: {}",
-                resp.status(),
-                resp.text().await.unwrap_or_default()
-            )));
-        }
-        Ok(())
+        self.send(req, "delete entry").await.map(drop)
     }
 
     async fn get_logged_time(&self, date: NaiveDate) -> Result<f32> {
         let workspace_id = self.get_workspace_id().await?;
-        let user_id = self.get_user_id().await?;
-
-        let start = format!("{}T00:00:00Z", date.format("%Y-%m-%d"));
-        let end = format!("{}T23:59:59Z", date.format("%Y-%m-%d"));
-
-        let url = format!(
-            "https://api.clockify.me/api/v1/workspaces/{workspace_id}/user/{user_id}/time-entries?start={start}&end={end}"
-        );
-
-        let resp = self
-            .client
-            .get(&url)
-            .header("X-Api-Key", &self.api_key)
-            .send()
-            .await
-            .map_err(|e| KlockError::NetworkError(e.to_string()))?;
-
-        if !resp.status().is_success() {
-            return Err(KlockError::PlatformError(format!(
-                "Clockify GET failed {}",
-                resp.status()
-            )));
-        }
-
-        #[derive(Deserialize)]
-        struct ClockifyEntry {
-            #[serde(rename = "timeInterval")]
-            time_interval: TimeInterval,
-        }
-
-        #[derive(Deserialize)]
-        struct TimeInterval {
-            duration: Option<String>,
-        }
-
-        let entries: Vec<ClockifyEntry> = resp
-            .json()
-            .await
-            .map_err(|e| KlockError::NetworkError(e.to_string()))?;
-
-        let total_hours: f32 = entries
+        let (from, to) = local_day_utc(date)?;
+        let entries = self.my_entries(&workspace_id, from, to).await?;
+        let seconds: i64 = entries
             .iter()
             .filter_map(|e| e.time_interval.duration.as_deref())
             .filter_map(parse_iso_duration)
             .sum();
-
-        Ok(total_hours)
-    }
-
-    fn platform_name(&self) -> &str {
-        "Clockify"
+        Ok(seconds as f32 / 3600.0)
     }
 }
 
-fn parse_iso_duration(s: &str) -> Option<f32> {
-    // Format: PT1H30M → 1.5
-    let s = s.strip_prefix("PT")?;
-    let hours = if let Some(h) = s.split('H').next() {
-        h.parse::<f32>().unwrap_or(0.0)
-    } else {
-        0.0
+/// Start and end in UTC: the local start time, plus the entry's length in whole minutes.
+/// The end can fall on the next day.
+fn entry_interval(entry: &TimeEntry) -> Result<(DateTime<Utc>, DateTime<Utc>)> {
+    let start = entry_start(entry.date, entry.start_time.as_deref())?.with_timezone(&Utc);
+    let end = start + chrono::Duration::seconds(entry_seconds(entry.hours)?);
+    Ok((start, end))
+}
+
+fn format_utc(t: DateTime<Utc>) -> String {
+    t.format("%Y-%m-%dT%H:%M:%SZ").to_string()
+}
+
+/// `[KEY] description`, as the Clockify Jira app shows linked entries.
+fn description(entry: &TimeEntry) -> String {
+    match entry.issue_key.as_deref() {
+        Some(key) if !entry.description.starts_with(&format!("[{key}]")) => {
+            format!("[{key}] {}", entry.description)
+        }
+        _ => entry.description.clone(),
+    }
+}
+
+/// ID of the entry with the same start and end instant. The description isn't compared:
+/// an entry synced from Jira at the same time is the same work.
+fn matching_entry(
+    entries: &[ClockifyEntry],
+    start: DateTime<Utc>,
+    end: DateTime<Utc>,
+) -> Option<String> {
+    let parse = |s: &Option<String>| {
+        s.as_deref()
+            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+            .map(|t| t.with_timezone(&Utc))
     };
-    let minutes = if s.contains('H') {
-        s.split('H')
-            .nth(1)
-            .and_then(|m| m.strip_suffix('M'))
-            .and_then(|m| m.parse::<f32>().ok())
-            .unwrap_or(0.0)
-    } else {
-        s.strip_suffix('M')
-            .and_then(|m| m.parse::<f32>().ok())
-            .unwrap_or(0.0)
+    entries
+        .iter()
+        .find(|e| {
+            parse(&e.time_interval.start) == Some(start) && parse(&e.time_interval.end) == Some(end)
+        })
+        .map(|e| e.id.clone())
+}
+
+/// The local calendar day `date`, as a UTC range.
+fn local_day_utc(date: NaiveDate) -> Result<(DateTime<Utc>, DateTime<Utc>)> {
+    let local = |d: NaiveDate| {
+        Local
+            .from_local_datetime(&d.and_time(chrono::NaiveTime::MIN))
+            .earliest()
+            .map(|t| t.with_timezone(&Utc))
+            .ok_or_else(|| KlockError::PlatformError(format!("Could not localize {d}")))
     };
-    Some(hours + minutes / 60.0)
+    Ok((local(date)?, local(date + chrono::Days::new(1))?))
+}
+
+/// Seconds in an ISO 8601 duration such as `PT1H30M` or `PT45M10S`.
+fn parse_iso_duration(s: &str) -> Option<i64> {
+    let mut rest = s.strip_prefix("PT")?;
+    if rest.is_empty() {
+        return None;
+    }
+    let mut seconds = 0i64;
+    for (unit, factor) in [('H', 3600), ('M', 60), ('S', 1)] {
+        if let Some(i) = rest.find(unit) {
+            let n: f64 = rest[..i].parse().ok()?;
+            seconds += (n * factor as f64).round() as i64;
+            rest = &rest[i + 1..];
+        }
+    }
+    rest.is_empty().then_some(seconds)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(start: Option<&str>, hours: f32) -> TimeEntry {
+        TimeEntry {
+            task_id: "10001".into(),
+            issue_key: Some("JP-1".into()),
+            project_name: Some("Project".into()),
+            hours,
+            description: "Did things".into(),
+            date: NaiveDate::from_ymd_opt(2026, 12, 8).unwrap(),
+            start_time: start.map(String::from),
+            end_time: None,
+        }
+    }
+
+    #[test]
+    fn interval_is_local_start_plus_length_in_utc() {
+        let (start, end) = entry_interval(&entry(Some("0900"), 1.5)).unwrap();
+        let local_start = entry_start(entry(Some("0900"), 1.5).date, Some("0900")).unwrap();
+        assert_eq!(start, local_start.with_timezone(&Utc));
+        assert_eq!(end - start, chrono::Duration::minutes(90));
+    }
+
+    #[test]
+    fn interval_can_end_the_next_day() {
+        let (start, end) = entry_interval(&entry(Some("2300"), 2.0)).unwrap();
+        assert_eq!(end - start, chrono::Duration::hours(2));
+        let local_end = end.with_timezone(&Local);
+        assert_eq!(
+            local_end.date_naive(),
+            NaiveDate::from_ymd_opt(2026, 12, 9).unwrap()
+        );
+    }
+
+    #[test]
+    fn interval_rejects_missing_start_instead_of_guessing() {
+        assert!(entry_interval(&entry(None, 1.0)).is_err());
+        assert!(entry_interval(&entry(Some("now"), 1.0)).is_err());
+        assert!(entry_interval(&entry(Some("0900"), 0.0)).is_err());
+    }
+
+    #[test]
+    fn description_gets_key_prefix_once() {
+        assert_eq!(description(&entry(None, 1.0)), "[JP-1] Did things");
+        let mut e = entry(None, 1.0);
+        e.description = "[JP-1] Did things".into();
+        assert_eq!(description(&e), "[JP-1] Did things");
+        e.issue_key = None;
+        assert_eq!(description(&e), "[JP-1] Did things");
+    }
+
+    #[test]
+    fn utc_format_is_clockify_style() {
+        let t = Utc.with_ymd_and_hms(2026, 12, 8, 3, 30, 0).unwrap();
+        assert_eq!(format_utc(t), "2026-12-08T03:30:00Z");
+    }
+
+    fn clockify_entry(id: &str, start: &str, end: &str) -> ClockifyEntry {
+        serde_json::from_str(&format!(
+            r#"{{"id":"{id}","description":"x","timeInterval":{{"start":"{start}","end":"{end}","duration":"PT1H"}}}}"#
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn finds_entry_with_same_start_and_end() {
+        let start = Utc.with_ymd_and_hms(2026, 12, 8, 3, 30, 0).unwrap();
+        let end = start + chrono::Duration::hours(1);
+        let entries = vec![
+            clockify_entry("a", "2026-12-08T03:30:00Z", "2026-12-08T04:00:00Z"),
+            clockify_entry("b", "2026-12-08T03:30:00Z", "2026-12-08T04:30:00Z"),
+        ];
+        assert_eq!(matching_entry(&entries, start, end).as_deref(), Some("b"));
+        assert!(matching_entry(&entries[..1], start, end).is_none());
+    }
+
+    #[test]
+    fn running_timer_without_end_never_matches() {
+        let e: ClockifyEntry = serde_json::from_str(
+            r#"{"id":"a","timeInterval":{"start":"2026-12-08T03:30:00Z","end":null,"duration":null}}"#,
+        )
+        .unwrap();
+        let start = Utc.with_ymd_and_hms(2026, 12, 8, 3, 30, 0).unwrap();
+        assert!(matching_entry(&[e], start, start + chrono::Duration::hours(1)).is_none());
+    }
+
+    #[test]
+    fn created_entry_id_parses() {
+        let c: CreatedEntry =
+            serde_json::from_str(r#"{"id":"65a1","description":"x","timeInterval":{}}"#).unwrap();
+        assert_eq!(c.id, "65a1");
+    }
+
+    #[test]
+    fn iso_durations_parse_to_seconds() {
+        assert_eq!(parse_iso_duration("PT1H30M"), Some(5400));
+        assert_eq!(parse_iso_duration("PT45M"), Some(2700));
+        assert_eq!(parse_iso_duration("PT2H"), Some(7200));
+        assert_eq!(parse_iso_duration("PT1H0M15S"), Some(3615));
+        assert_eq!(parse_iso_duration("PT30S"), Some(30));
+        assert_eq!(parse_iso_duration("PT"), None);
+        assert_eq!(parse_iso_duration("1H"), None);
+        assert_eq!(parse_iso_duration("PT1X"), None);
+    }
+
+    #[test]
+    fn local_day_is_24_hours_outside_dst_changes() {
+        let (from, to) = local_day_utc(NaiveDate::from_ymd_opt(2026, 12, 8).unwrap()).unwrap();
+        assert_eq!(
+            from.with_timezone(&Local).date_naive(),
+            NaiveDate::from_ymd_opt(2026, 12, 8).unwrap()
+        );
+        assert!(to > from);
+    }
 }

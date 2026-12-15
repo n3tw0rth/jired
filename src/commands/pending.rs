@@ -13,7 +13,7 @@ use crate::services::audit::{audit, clocks_of, entry_minutes, unpushed_minutes};
 use crate::services::pending::{apply_patch, push_all, remove as remove_entry, PendingPatch};
 use crate::services::sessions::{perform_search_tasks, resolve_project};
 use crate::session::{fuzzy_select, prompt_confirm, prompt_text};
-use crate::utils::time::format_minutes;
+use crate::utils::time::{format_minutes, format_span};
 
 pub async fn handle(action: Option<PendingAction>) -> Result<()> {
     match action.unwrap_or(PendingAction::List { date: None }) {
@@ -71,10 +71,9 @@ async fn list(date: Option<NaiveDate>) -> Result<()> {
         for e in &day.entries {
             let key = e.task_key.as_deref().unwrap_or(&e.task_id);
             println!(
-                "  #{:<3} {}-{}  {}  [{}] {}",
+                "  #{:<3} {:<12} {}  [{}] {}",
                 e.idx,
-                e.start_time.as_deref().unwrap_or("????"),
-                e.end_time.as_deref().unwrap_or("????"),
+                format_span(e.start_time.as_deref(), e.end_time.as_deref()),
                 format_minutes(entry_minutes(e)).yellow(),
                 key.bold(),
                 e.description
@@ -254,8 +253,22 @@ async fn push(skip_confirm: bool, date: Option<NaiveDate>) -> Result<()> {
         return Ok(());
     }
 
-    let report = push_all(&cfg, &mut store, date).await;
+    let mut history = config::load_history()?;
+    let recorded_before = history.records.len();
+    let report = push_all(&cfg, &mut store, &mut history, date).await;
+    let recorded = history.records.len() - recorded_before;
+    // History first: if saving the queue fails, the worklog IDs are still kept.
+    config::save_history(&history)?;
     config::save_pending(&store)?;
+
+    for (idx, clock_id) in &report.already_there {
+        println!(
+            "{} #{} already on '{}': a matching worklog exists, so nothing was posted",
+            "·".dimmed(),
+            idx,
+            clock_id
+        );
+    }
 
     for (idx, msg) in &report.errors {
         println!("{} #{} {}", "✗".red(), idx, msg);
@@ -270,6 +283,13 @@ async fn push(skip_confirm: bool, date: Option<NaiveDate>) -> Result<()> {
         );
     } else {
         println!("{} {} pushed", "■".blue(), report.fully);
+    }
+    if recorded > 0 {
+        println!(
+            "  {} {recorded} worklog{} saved: `klock history list --date YYYY-MM-DD` shows them, `klock history edit/delete <id>` fixes one",
+            "·".dimmed(),
+            if recorded == 1 { "" } else { "s" }
+        );
     }
     Ok(())
 }

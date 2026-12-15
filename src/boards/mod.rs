@@ -19,14 +19,12 @@ pub struct RemoteTask {
     pub key: String,
     pub title: String,
     pub status: String,
-    pub assignee: Option<String>,
 }
 
 #[async_trait]
 pub trait Board: Send + Sync {
     async fn search_projects(&self, query: &str) -> Result<Vec<RemoteProject>>;
     async fn search_tasks(&self, project_id: &str, query: &str) -> Result<Vec<RemoteTask>>;
-    fn platform_name(&self) -> &str;
 }
 
 pub fn build_board(config: &BoardConfig) -> Result<Box<dyn Board>> {

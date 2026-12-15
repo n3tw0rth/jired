@@ -170,6 +170,20 @@ mod tests {
     }
 
     #[test]
+    fn entry_past_midnight_keeps_the_start_date() {
+        let entry = build_pending_entry(&session(Some("2300")), &project(), "0030").unwrap();
+        assert_eq!(entry.date, NaiveDate::from_ymd_opt(2026, 12, 8).unwrap());
+        assert_eq!(entry.end_time.as_deref(), Some("0030"));
+        assert!((entry.hours - 1.5).abs() < 1e-3);
+    }
+
+    #[test]
+    fn entry_rejects_long_overnight() {
+        // Started 09:15, stop typed as 0900: 23h45m overnight is a typo.
+        assert!(build_pending_entry(&session(None), &project(), "0900").is_err());
+    }
+
+    #[test]
     fn entry_stores_override_start() {
         let entry = build_pending_entry(&session(Some("0800")), &project(), "0930").unwrap();
         assert_eq!(entry.start_time.as_deref(), Some("0800"));

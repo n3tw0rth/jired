@@ -363,7 +363,7 @@ fn draw_auth_form(
     frame.render_widget(footer, layout[footer_row]);
 }
 
-fn field_input<'a>(draft: &'a AuthDraft, field: AuthFieldFocus) -> (&'a tui_input::Input, bool) {
+fn field_input(draft: &AuthDraft, field: AuthFieldFocus) -> (&tui_input::Input, bool) {
     match draft {
         AuthDraft::Board {
             base_url,
@@ -552,6 +552,8 @@ fn draw_time_prompt(
     frame.render_widget(footer, layout[3]);
 }
 
+// A draw function for one overlay: each argument is a piece of that overlay's state.
+#[allow(clippy::too_many_arguments)]
 fn draw_task_results(
     frame: &mut Frame,
     area: Rect,

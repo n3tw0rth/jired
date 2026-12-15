@@ -46,6 +46,7 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
         Some(Commands::Set { date }) => commands::set::handle(date).await?,
         Some(Commands::Log { summary }) => commands::log::handle(summary).await?,
         Some(Commands::Pending { action }) => commands::pending::handle(action).await?,
+        Some(Commands::History { action }) => commands::history::handle(action).await?,
     }
     Ok(())
 }

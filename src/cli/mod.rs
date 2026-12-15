@@ -69,6 +69,52 @@ pub enum Commands {
         #[command(subcommand)]
         action: Option<PendingAction>,
     },
+    /// Worklogs klock has pushed: list them, or fix one on its clock
+    History {
+        #[command(subcommand)]
+        action: Option<HistoryAction>,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum HistoryAction {
+    /// List pushed worklogs for the active date (default if no action)
+    List {
+        /// Only this date (YYYY-MM-DD) instead of the active date
+        #[arg(long, value_parser = date_arg, conflicts_with = "all")]
+        date: Option<NaiveDate>,
+        /// Every date
+        #[arg(long)]
+        all: bool,
+    },
+    /// Change a pushed worklog on its clock (same rules as `pending edit`)
+    Edit {
+        /// History ID (see `klock history`)
+        id: u32,
+        /// New duration in hours (decimal). Moves the end time; with --end, moves the start
+        #[arg(long)]
+        hours: Option<f32>,
+        /// New start time (HHMM or 'now'). Hours are recalculated
+        #[arg(long, value_parser = hhmm_arg)]
+        start: Option<String>,
+        /// New end time (HHMM or 'now'). Hours are recalculated
+        #[arg(long, value_parser = hhmm_arg)]
+        end: Option<String>,
+        /// New description
+        #[arg(long)]
+        description: Option<String>,
+    },
+    /// Delete a pushed worklog from its clock
+    Delete {
+        /// History ID (see `klock history`)
+        id: u32,
+        /// Skip confirmation prompt
+        #[arg(long, short)]
+        yes: bool,
+        /// Only forget klock's record; leave the clock alone (e.g. already deleted there)
+        #[arg(long)]
+        local: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -195,6 +241,73 @@ mod tests {
             _ => panic!("expected `pending push`"),
         }
         assert!(parse(&["pending", "push", "--date", "2026-12-32"]).is_err());
+    }
+
+    fn history(args: &[&str]) -> Option<HistoryAction> {
+        match parse(args).unwrap().command {
+            Some(Commands::History { action }) => action,
+            _ => panic!("expected `history`"),
+        }
+    }
+
+    #[test]
+    fn bare_history_has_no_action() {
+        assert!(history(&["history"]).is_none());
+    }
+
+    #[test]
+    fn history_list_takes_date_or_all_not_both() {
+        match history(&["history", "list", "--date", "2026-12-08"]) {
+            Some(HistoryAction::List { date, all }) => {
+                assert_eq!(date, NaiveDate::from_ymd_opt(2026, 12, 8));
+                assert!(!all);
+            }
+            _ => panic!("expected list"),
+        }
+        assert!(matches!(
+            history(&["history", "list", "--all"]),
+            Some(HistoryAction::List {
+                date: None,
+                all: true
+            })
+        ));
+        assert!(parse(&["history", "list", "--all", "--date", "2026-12-08"]).is_err());
+    }
+
+    #[test]
+    fn history_edit_validates_times() {
+        match history(&["history", "edit", "3", "--start", "0930", "--hours", "1.5"]) {
+            Some(HistoryAction::Edit {
+                id, start, hours, ..
+            }) => {
+                assert_eq!(id, 3);
+                assert_eq!(start.as_deref(), Some("0930"));
+                assert_eq!(hours, Some(1.5));
+            }
+            _ => panic!("expected edit"),
+        }
+        assert!(parse(&["history", "edit", "3", "--end", "2500"]).is_err());
+        assert!(parse(&["history", "edit"]).is_err());
+    }
+
+    #[test]
+    fn history_delete_flags() {
+        assert!(matches!(
+            history(&["history", "delete", "2", "-y", "--local"]),
+            Some(HistoryAction::Delete {
+                id: 2,
+                yes: true,
+                local: true
+            })
+        ));
+        assert!(matches!(
+            history(&["history", "delete", "2"]),
+            Some(HistoryAction::Delete {
+                yes: false,
+                local: false,
+                ..
+            })
+        ));
     }
 
     #[test]

@@ -137,6 +137,33 @@ pub fn link_clock_to_project(cfg: &mut AppConfig, code: &str, clock_id: &str) ->
     config::save_config(cfg)
 }
 
+/// A warning when the project has both a Jira worklog clock and a Clockify clock. If
+/// Clockify syncs from Jira (the Clockify Jira app), each push would reach Clockify twice.
+pub fn double_clock_warning(cfg: &AppConfig, code: &str) -> Option<String> {
+    let proj = cfg.projects.iter().find(|p| p.code == code)?;
+    let ids_of = |platform: ClockPlatform| -> Vec<&str> {
+        proj.clock_ids
+            .iter()
+            .filter(|id| {
+                cfg.clocks
+                    .iter()
+                    .any(|c| &c.id == *id && c.platform == platform)
+            })
+            .map(String::as_str)
+            .collect()
+    };
+    let jira = ids_of(ClockPlatform::Jira);
+    let clockify = ids_of(ClockPlatform::Clockify);
+    if jira.is_empty() || clockify.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "Project {code} now logs to Jira ({}) and Clockify ({}). If Clockify syncs from Jira, every entry reaches Clockify twice. Unlink one with `klock remove {code}`.",
+        jira.join(", "),
+        clockify.join(", ")
+    ))
+}
+
 pub fn unlink_integration(
     cfg: &mut AppConfig,
     code: &str,
@@ -163,4 +190,57 @@ pub fn pending_affected_by_clock_unlink(pending: &PendingStore, clock_id: &str) 
         .filter(|e| e.clock_ids.iter().any(|cid| cid == clock_id))
         .map(|e| e.idx)
         .collect()
+}
+
+#[cfg(test)]
+mod double_clock_tests {
+    use super::*;
+
+    fn cfg(clock_ids: &[&str]) -> AppConfig {
+        let clock = |id: &str, platform| ClockConfig {
+            id: id.into(),
+            platform,
+            base_url: String::new(),
+            email: String::new(),
+        };
+        AppConfig {
+            boards: vec![],
+            clocks: vec![
+                clock("jira-worklog-1", ClockPlatform::Jira),
+                clock("clockify", ClockPlatform::Clockify),
+                clock("jira-worklog-2", ClockPlatform::Jira),
+            ],
+            projects: vec![ProjectConfig {
+                code: "JP".into(),
+                board_ids: vec![],
+                clock_ids: clock_ids.iter().map(|c| c.to_string()).collect(),
+                platform_project_id: String::new(),
+                platform_project_name: String::new(),
+            }],
+        }
+    }
+
+    #[test]
+    fn warns_for_jira_and_clockify() {
+        let w = double_clock_warning(&cfg(&["jira-worklog-1", "clockify"]), "JP").unwrap();
+        assert!(
+            w.contains("jira-worklog-1") && w.contains("clockify"),
+            "{w}"
+        );
+        assert!(w.contains("klock remove JP"), "{w}");
+    }
+
+    #[test]
+    fn no_warning_for_one_platform() {
+        assert!(double_clock_warning(&cfg(&["jira-worklog-1"]), "JP").is_none());
+        assert!(double_clock_warning(&cfg(&["clockify"]), "JP").is_none());
+        // Two Jira clocks are two Jira sites, not a Clockify double.
+        assert!(double_clock_warning(&cfg(&["jira-worklog-1", "jira-worklog-2"]), "JP").is_none());
+    }
+
+    #[test]
+    fn no_warning_for_unknown_project_or_clock() {
+        assert!(double_clock_warning(&cfg(&["jira-worklog-1", "clockify"]), "XX").is_none());
+        assert!(double_clock_warning(&cfg(&["jira-worklog-1", "gone"]), "JP").is_none());
+    }
 }

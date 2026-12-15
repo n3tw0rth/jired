@@ -1,12 +1,13 @@
 use chrono::NaiveDate;
 
 use crate::boards::RemoteTask;
-use crate::clocks::{build_clock, TimeEntry};
-use crate::config::models::{AppConfig, PendingEntry, PendingStore};
+use crate::clocks::{build_clock, Clock, TimeEntry};
+use crate::config::models::{AppConfig, HistoryStore, PendingStore};
 use crate::error::{KlockError, Result};
-use crate::utils::time::{format_minutes, hhmm_to_minutes, minutes_to_hhmm, parse_optional_hhmm};
-
-const MINUTES_PER_DAY: u32 = 24 * 60;
+use crate::utils::time::{
+    format_minutes, hhmm_to_minutes, minutes_to_hhmm, parse_optional_hhmm, span_minutes,
+    MINUTES_PER_DAY,
+};
 
 #[derive(Debug, Clone, Default)]
 pub struct PendingPatch {
@@ -23,6 +24,9 @@ pub struct PushReport {
     pub fully: usize,
     pub partial: usize,
     pub errors: Vec<(u32, String)>,
+    /// (pending idx, clock id): a matching worklog was already on the clock, so
+    /// nothing was posted (a retry after a lost response, for example).
+    pub already_there: Vec<(u32, String)>,
 }
 
 pub fn apply_patch(store: &mut PendingStore, idx: u32, patch: PendingPatch) -> Result<()> {
@@ -40,13 +44,17 @@ pub fn apply_patch(store: &mut PendingStore, idx: u32, patch: PendingPatch) -> R
     }
 
     // Validate everything before changing the entry, so a bad field leaves it untouched.
-    let start = patch
-        .start
-        .as_deref()
-        .map(parse_optional_hhmm)
-        .transpose()?;
-    let end = patch.end.as_deref().map(parse_optional_hhmm).transpose()?;
-    let times = resolve_times(entry, start, end, patch.hours)?;
+    let current = Times {
+        start: entry.start_time.clone(),
+        end: entry.end_time.clone(),
+        hours: entry.hours,
+    };
+    let times = resolve_edit(
+        &current,
+        patch.start.as_deref(),
+        patch.end.as_deref(),
+        patch.hours,
+    )?;
 
     entry.start_time = times.start;
     entry.end_time = times.end;
@@ -67,12 +75,25 @@ pub fn apply_patch(store: &mut PendingStore, idx: u32, patch: PendingPatch) -> R
     Ok(())
 }
 
-/// Start, end and hours of an entry after an edit.
-#[derive(Debug)]
-struct Times {
-    start: Option<String>,
-    end: Option<String>,
-    hours: f32,
+/// Start, end and hours of an entry.
+#[derive(Debug, Clone)]
+pub struct Times {
+    pub start: Option<String>,
+    pub end: Option<String>,
+    pub hours: f32,
+}
+
+/// Parses the raw `--start`/`--end` edit values ("" clears, "now" expands) and works out
+/// the new times. Used by `pending edit` and `history edit`.
+pub fn resolve_edit(
+    current: &Times,
+    start: Option<&str>,
+    end: Option<&str>,
+    hours: Option<f32>,
+) -> Result<Times> {
+    let start = start.map(parse_optional_hhmm).transpose()?;
+    let end = end.map(parse_optional_hhmm).transpose()?;
+    resolve_times(current, start, end, hours)
 }
 
 /// Works out start, end and hours after an edit so the three agree.
@@ -82,8 +103,10 @@ struct Times {
 /// - Hours changed: the end moves (start + hours). If the edit sets the end but not the
 ///   start, or the entry has no start, the start moves instead (end - hours).
 /// - All three set: they must agree, or the edit is rejected.
+///
+/// An end before the start means the next day (up to `MAX_OVERNIGHT_MINUTES`).
 fn resolve_times(
-    entry: &PendingEntry,
+    current: &Times,
     start: Option<Option<String>>,
     end: Option<Option<String>>,
     hours: Option<f32>,
@@ -92,13 +115,13 @@ fn resolve_times(
     let end_set = matches!(end, Some(Some(_)));
     let start_in_edit = start.is_some();
     let end_in_edit = end.is_some();
-    let mut start = start.unwrap_or_else(|| entry.start_time.clone());
-    let mut end = end.unwrap_or_else(|| entry.end_time.clone());
+    let mut start = start.unwrap_or_else(|| current.start.clone());
+    let mut end = end.unwrap_or_else(|| current.end.clone());
 
     let Some(hours) = hours else {
         let hours = match (&start, &end) {
             (Some(s), Some(e)) if start_set || end_set => minutes_between(s, e)? as f32 / 60.0,
-            _ => entry.hours,
+            _ => current.hours,
         };
         return Ok(Times { start, end, hours });
     };
@@ -119,6 +142,10 @@ fn resolve_times(
         (Some(s), _) if !end_in_edit => end = Some(shift(s, minutes as i64)?),
         (None, Some(e)) if !start_in_edit => start = Some(shift(e, -(minutes as i64))?),
         _ => {}
+    }
+    // A move that wraps past midnight must still be a valid overnight entry.
+    if let (Some(s), Some(e)) = (&start, &end) {
+        minutes_between(s, e)?;
     }
 
     Ok(Times {
@@ -145,28 +172,15 @@ fn hours_to_minutes(hours: f32) -> Result<u32> {
 }
 
 fn minutes_between(start: &str, end: &str) -> Result<u32> {
-    let invalid = |t: &str| KlockError::ConfigError(format!("Invalid time '{t}'."));
-    let s = hhmm_to_minutes(start).ok_or_else(|| invalid(start))?;
-    let e = hhmm_to_minutes(end).ok_or_else(|| invalid(end))?;
-    if e <= s {
-        return Err(KlockError::ConfigError(format!(
-            "End {end} must be after start {start}."
-        )));
-    }
-    Ok(e - s)
+    span_minutes(start, end).map_err(KlockError::ConfigError)
 }
 
-/// Moves an HHMM time by `minutes`. Errors if the result leaves the same day.
+/// Moves an HHMM time by `minutes`, wrapping past midnight. The caller checks that the
+/// resulting start/end is a valid span.
 fn shift(time: &str, minutes: i64) -> Result<String> {
     let base = hhmm_to_minutes(time)
         .ok_or_else(|| KlockError::ConfigError(format!("Invalid time '{time}'.")))?;
-    let moved = base as i64 + minutes;
-    if !(0..MINUTES_PER_DAY as i64).contains(&moved) {
-        return Err(KlockError::ConfigError(format!(
-            "Moving {time} by {} leaves the day. Entries can't cross midnight.",
-            format_minutes(minutes.unsigned_abs() as u32)
-        )));
-    }
+    let moved = (base as i64 + minutes).rem_euclid(MINUTES_PER_DAY as i64);
     Ok(minutes_to_hhmm(moved as u32))
 }
 
@@ -181,13 +195,35 @@ pub fn remove(store: &mut PendingStore, idx: u32) -> Result<()> {
     Ok(())
 }
 
-/// Pushes pending entries to their clocks. With `date`, only entries on that date; the
-/// rest stay in the store unchanged.
+/// Pushes pending entries to their clocks and records each worklog in `history`.
+/// With `date`, only entries on that date; the rest stay in the store unchanged.
 pub async fn push_all(
     cfg: &AppConfig,
     store: &mut PendingStore,
+    history: &mut HistoryStore,
     date: Option<NaiveDate>,
 ) -> PushReport {
+    push_with(store, history, date, |clock_id| {
+        let clock_cfg = cfg
+            .clocks
+            .iter()
+            .find(|c| c.id == clock_id)
+            .ok_or_else(|| format!("clock '{clock_id}' missing from config"))?;
+        build_clock(clock_cfg).map_err(|e| format!("clock '{clock_id}' init failed: {e}"))
+    })
+    .await
+}
+
+/// `push_all` with the clocks supplied by `make_clock`, so tests can use a fake clock.
+async fn push_with<F>(
+    store: &mut PendingStore,
+    history: &mut HistoryStore,
+    date: Option<NaiveDate>,
+    make_clock: F,
+) -> PushReport
+where
+    F: Fn(&str) -> std::result::Result<Box<dyn Clock>, String>,
+{
     let next_idx = store.next_idx;
     let entries = std::mem::take(&mut store.entries);
     let mut remaining = Vec::new();
@@ -210,34 +246,23 @@ pub async fn push_all(
             continue;
         }
 
+        let time_entry = TimeEntry::from(&entry);
         for clock_id in &to_push {
-            let Some(clock_cfg) = cfg.clocks.iter().find(|c| &c.id == clock_id) else {
-                report
-                    .errors
-                    .push((entry.idx, format!("clock '{clock_id}' missing from config")));
-                continue;
-            };
-            let clock = match build_clock(clock_cfg) {
+            let clock = match make_clock(clock_id) {
                 Ok(c) => c,
                 Err(e) => {
-                    report
-                        .errors
-                        .push((entry.idx, format!("clock '{clock_id}' init failed: {e}")));
+                    report.errors.push((entry.idx, e));
                     continue;
                 }
             };
-            let time_entry = TimeEntry {
-                task_id: entry.task_id.clone(),
-                issue_key: entry.task_key.clone(),
-                project_name: Some(entry.platform_project_name.clone()),
-                hours: entry.hours,
-                description: entry.description.clone(),
-                date: entry.date,
-                start_time: entry.start_time.clone(),
-                end_time: entry.end_time.clone(),
-            };
-            match clock.log_time(&time_entry).await {
-                Ok(()) => entry.pushed_clock_ids.push(clock_id.clone()),
+            match push_one(clock.as_ref(), &time_entry).await {
+                Ok((remote_id, existed)) => {
+                    entry.pushed_clock_ids.push(clock_id.clone());
+                    history.record(&entry, clock_id, remote_id);
+                    if existed {
+                        report.already_there.push((entry.idx, clock_id.clone()));
+                    }
+                }
                 Err(e) => report
                     .errors
                     .push((entry.idx, format!("'{clock_id}' failed: {e}"))),
@@ -257,9 +282,20 @@ pub async fn push_all(
     report
 }
 
+/// Posts one entry to one clock, unless a matching worklog is already there.
+/// Returns the worklog's ID and whether it already existed. If the check itself
+/// fails, nothing is posted: a retry is safer than a duplicate.
+async fn push_one(clock: &dyn Clock, entry: &TimeEntry) -> Result<(String, bool)> {
+    if let Some(id) = clock.find_existing(entry).await? {
+        return Ok((id, true));
+    }
+    Ok((clock.log_time(entry).await?, false))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::models::PendingEntry;
 
     fn store_with_entry() -> PendingStore {
         PendingStore {
@@ -450,9 +486,34 @@ mod tests {
     }
 
     #[test]
-    fn hours_past_midnight_is_rejected() {
-        assert!(edit(patch_hours(Some("2300"), None, 2.0)).is_err());
-        assert!(edit(patch_hours(None, Some("0100"), 2.0)).is_err());
+    fn hours_past_midnight_make_an_overnight_entry() {
+        assert_times(
+            edit(patch_hours(Some("2300"), None, 2.0)).unwrap(),
+            "2300",
+            "0100",
+            2.0,
+        );
+        assert_times(
+            edit(patch_hours(None, Some("0100"), 2.0)).unwrap(),
+            "2300",
+            "0100",
+            2.0,
+        );
+    }
+
+    #[test]
+    fn end_after_midnight_recalculates_hours() {
+        let mut store = store_with_entry();
+        apply_patch(&mut store, 1, patch(Some("2230"), Some("0015"))).unwrap();
+        assert!((store.entries[0].hours - 1.75).abs() < 1e-4);
+    }
+
+    #[test]
+    fn overnight_longer_than_the_cap_is_rejected() {
+        // 09:00 + 20h ends at 05:00 the next day: over the 12h overnight cap.
+        assert!(edit(patch_hours(None, None, 20.0)).is_err());
+        // Start moved to 11:00 with the end at 10:00 would be 23h overnight.
+        assert!(edit(patch(Some("1100"), None)).is_err());
     }
 
     #[test]
@@ -483,7 +544,6 @@ mod tests {
             key: "JP-2".into(),
             title: "Other task".into(),
             status: "In Progress".into(),
-            assignee: None,
         }
     }
 
@@ -589,6 +649,7 @@ mod tests {
         let report = push_all(
             &AppConfig::default(),
             &mut store,
+            &mut HistoryStore::default(),
             Some(NaiveDate::from_ymd_opt(2026, 12, 9).unwrap()),
         )
         .await;
@@ -610,6 +671,7 @@ mod tests {
         let report = push_all(
             &AppConfig::default(),
             &mut store,
+            &mut HistoryStore::default(),
             Some(NaiveDate::from_ymd_opt(2026, 12, 8).unwrap()),
         )
         .await;
@@ -627,8 +689,191 @@ mod tests {
             next_idx: 3,
             entries: vec![on(1, 8, &["jira"]), on(2, 9, &["jira"])],
         };
-        let report = push_all(&AppConfig::default(), &mut store, None).await;
+        let report = push_all(
+            &AppConfig::default(),
+            &mut store,
+            &mut HistoryStore::default(),
+            None,
+        )
+        .await;
         assert_eq!(report.fully, 2);
         assert!(store.entries.is_empty());
+    }
+
+    /// What a fake clock does, and what it saw. Shared by every clock `make_clock` builds.
+    #[derive(Default)]
+    struct FakeState {
+        /// clock id -> ID `find_existing` returns.
+        existing: std::collections::HashMap<String, String>,
+        /// Clocks whose `find_existing` fails.
+        find_fails: Vec<String>,
+        /// Clocks whose `log_time` fails.
+        log_fails: Vec<String>,
+        /// (clock id, task id) for each post.
+        posted: Vec<(String, String)>,
+    }
+
+    struct FakeClock {
+        id: String,
+        state: std::sync::Arc<std::sync::Mutex<FakeState>>,
+    }
+
+    #[async_trait::async_trait]
+    impl Clock for FakeClock {
+        async fn log_time(&self, entry: &TimeEntry) -> Result<String> {
+            let mut st = self.state.lock().unwrap();
+            if st.log_fails.contains(&self.id) {
+                return Err(KlockError::PlatformError("post failed".into()));
+            }
+            st.posted.push((self.id.clone(), entry.task_id.clone()));
+            Ok(format!("{}-new-{}", self.id, st.posted.len()))
+        }
+        async fn find_existing(&self, _entry: &TimeEntry) -> Result<Option<String>> {
+            let st = self.state.lock().unwrap();
+            if st.find_fails.contains(&self.id) {
+                return Err(KlockError::NetworkError("lookup failed".into()));
+            }
+            Ok(st.existing.get(&self.id).cloned())
+        }
+        async fn update_time(&self, _: &str, _: &TimeEntry) -> Result<()> {
+            unreachable!("push never updates")
+        }
+        async fn delete_time(&self, _: &str, _: &TimeEntry) -> Result<()> {
+            unreachable!("push never deletes")
+        }
+        async fn get_logged_time(&self, _: NaiveDate) -> Result<f32> {
+            unreachable!("push never reads totals")
+        }
+    }
+
+    type Shared = std::sync::Arc<std::sync::Mutex<FakeState>>;
+
+    async fn fake_push(
+        store: &mut PendingStore,
+        history: &mut HistoryStore,
+        state: &Shared,
+    ) -> PushReport {
+        push_with(store, history, None, |id| {
+            if id == "missing" {
+                return Err(format!("clock '{id}' missing from config"));
+            }
+            Ok(Box::new(FakeClock {
+                id: id.to_string(),
+                state: state.clone(),
+            }) as Box<dyn Clock>)
+        })
+        .await
+    }
+
+    fn two_clock_store() -> PendingStore {
+        let mut store = store_with_entry();
+        store.entries[0].clock_ids = vec!["jira".into(), "clockify".into()];
+        store
+    }
+
+    #[tokio::test]
+    async fn push_posts_and_records_each_worklog() {
+        let state = Shared::default();
+        let mut store = two_clock_store();
+        let mut history = HistoryStore::default();
+        let report = fake_push(&mut store, &mut history, &state).await;
+
+        assert_eq!((report.fully, report.partial), (1, 0));
+        assert!(report.errors.is_empty() && report.already_there.is_empty());
+        assert!(store.entries.is_empty());
+        assert_eq!(state.lock().unwrap().posted.len(), 2);
+
+        let recs: Vec<(&str, &str)> = history
+            .records
+            .iter()
+            .map(|r| (r.clock_id.as_str(), r.remote_id.as_str()))
+            .collect();
+        assert_eq!(
+            recs,
+            vec![("jira", "jira-new-1"), ("clockify", "clockify-new-2")]
+        );
+        assert_eq!(history.records[0].pending_idx, 1);
+        assert_eq!(history.records[0].task_key.as_deref(), Some("JP-1"));
+        assert_eq!(history.records[0].start_time.as_deref(), Some("0900"));
+    }
+
+    #[tokio::test]
+    async fn push_skips_a_worklog_that_is_already_there() {
+        let state = Shared::default();
+        state
+            .lock()
+            .unwrap()
+            .existing
+            .insert("jira".into(), "10500".into());
+        let mut store = two_clock_store();
+        let mut history = HistoryStore::default();
+        let report = fake_push(&mut store, &mut history, &state).await;
+
+        assert_eq!(report.fully, 1);
+        assert_eq!(report.already_there, vec![(1, "jira".to_string())]);
+        // Only Clockify got a post; the Jira worklog was found and recorded instead.
+        assert_eq!(
+            state.lock().unwrap().posted,
+            vec![("clockify".to_string(), "10001".to_string())]
+        );
+        assert_eq!(history.records[0].remote_id, "10500");
+        assert_eq!(history.records.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn failed_lookup_posts_nothing_and_keeps_the_entry() {
+        let state = Shared::default();
+        state.lock().unwrap().find_fails.push("jira".into());
+        let mut store = store_with_entry();
+        let mut history = HistoryStore::default();
+        let report = fake_push(&mut store, &mut history, &state).await;
+
+        assert_eq!((report.fully, report.partial), (0, 1));
+        assert_eq!(report.errors.len(), 1);
+        assert!(report.errors[0].1.contains("lookup failed"));
+        assert!(state.lock().unwrap().posted.is_empty());
+        assert!(history.records.is_empty());
+        assert_eq!(store.entries.len(), 1);
+        assert!(store.entries[0].pushed_clock_ids.is_empty());
+    }
+
+    #[tokio::test]
+    async fn partial_push_records_only_what_succeeded_and_retry_finishes() {
+        let state = Shared::default();
+        state.lock().unwrap().log_fails.push("clockify".into());
+        let mut store = two_clock_store();
+        let mut history = HistoryStore::default();
+        let report = fake_push(&mut store, &mut history, &state).await;
+
+        assert_eq!((report.fully, report.partial), (0, 1));
+        assert_eq!(store.entries[0].pushed_clock_ids, vec!["jira".to_string()]);
+        assert_eq!(history.records.len(), 1);
+
+        // Retry: Clockify works now, and Jira is not posted again.
+        state.lock().unwrap().log_fails.clear();
+        let report = fake_push(&mut store, &mut history, &state).await;
+        assert_eq!((report.fully, report.partial), (1, 0));
+        assert!(store.entries.is_empty());
+        let posted: Vec<String> = state
+            .lock()
+            .unwrap()
+            .posted
+            .iter()
+            .map(|(c, _)| c.clone())
+            .collect();
+        assert_eq!(posted, vec!["jira", "clockify"]);
+        assert_eq!(history.records.len(), 2);
+        assert_eq!(history.records[1].id, 2);
+    }
+
+    #[tokio::test]
+    async fn missing_clock_is_an_error_not_a_record() {
+        let state = Shared::default();
+        let mut store = store_with_entry();
+        store.entries[0].clock_ids = vec!["missing".into()];
+        let mut history = HistoryStore::default();
+        let report = fake_push(&mut store, &mut history, &state).await;
+        assert_eq!(report.errors.len(), 1);
+        assert!(history.records.is_empty());
     }
 }

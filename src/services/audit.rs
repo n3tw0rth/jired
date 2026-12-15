@@ -6,7 +6,9 @@ use std::collections::BTreeMap;
 use chrono::NaiveDate;
 
 use crate::config::models::PendingEntry;
-use crate::utils::time::{format_minutes, hhmm_to_minutes, minutes_to_hhmm};
+use crate::utils::time::{
+    format_minutes, hhmm_to_minutes, minutes_to_hhmm, span_minutes, MINUTES_PER_DAY,
+};
 
 /// Pending entries for one date, sorted by start time, with what the audit found.
 #[derive(Debug)]
@@ -19,7 +21,8 @@ pub struct DayAudit<'a> {
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Note {
-    /// Entry `second` starts before entry `first` ends. `from`-`to` is the shared time.
+    /// Entry `second` starts before entry `first` ends. `from`-`to` is the shared time,
+    /// in minutes since the day's midnight (past 1440 = the next day).
     Overlap {
         first: u32,
         second: u32,
@@ -44,13 +47,13 @@ impl Note {
             } => format!(
                 "#{second} overlaps #{first} by {} ({}-{})",
                 format_minutes(to - from),
-                minutes_to_hhmm(*from),
-                minutes_to_hhmm(*to)
+                clock_time(*from),
+                clock_time(*to)
             ),
             Note::Gap { from, to } => format!(
                 "gap {}-{} ({})",
-                minutes_to_hhmm(*from),
-                minutes_to_hhmm(*to),
+                clock_time(*from),
+                clock_time(*to),
                 format_minutes(to - from)
             ),
             Note::MissingTimes { idx } => format!(
@@ -88,7 +91,12 @@ pub fn audit(entries: &[PendingEntry], date: Option<NaiveDate>) -> Vec<DayAudit<
 
 /// Whole minutes in an entry's hours.
 pub fn entry_minutes(entry: &PendingEntry) -> u32 {
-    let m = (f64::from(entry.hours) * 60.0).round();
+    entry_minutes_of(entry.hours)
+}
+
+/// Whole minutes in an hours value; 0 for zero, negative or NaN.
+pub fn entry_minutes_of(hours: f32) -> u32 {
+    let m = (f64::from(hours) * 60.0).round();
     if m.is_finite() && m > 0.0 {
         m as u32
     } else {
@@ -117,11 +125,22 @@ pub fn clocks_of(entries: &[&PendingEntry]) -> Vec<String> {
     clocks
 }
 
-/// Start and end in minutes since midnight, if both are valid and end is after start.
+/// Start and end in minutes since the day's midnight, if both are valid. An entry past
+/// midnight ends after 1440.
 fn span(entry: &PendingEntry) -> Option<(u32, u32)> {
-    let s = hhmm_to_minutes(entry.start_time.as_deref()?)?;
-    let e = hhmm_to_minutes(entry.end_time.as_deref()?)?;
-    (e > s).then_some((s, e))
+    let start = entry.start_time.as_deref()?;
+    let s = hhmm_to_minutes(start)?;
+    let len = span_minutes(start, entry.end_time.as_deref()?).ok()?;
+    Some((s, s + len))
+}
+
+/// HHMM for minutes since the day's midnight, with "+1" for the next day.
+fn clock_time(minutes: u32) -> String {
+    if minutes >= MINUTES_PER_DAY {
+        format!("{}+1", minutes_to_hhmm(minutes - MINUTES_PER_DAY))
+    } else {
+        minutes_to_hhmm(minutes)
+    }
 }
 
 /// `entries` must be sorted by start, as `audit` does.
@@ -315,6 +334,47 @@ mod tests {
                 Note::MissingTimes { idx: 3 },
                 Note::MissingTimes { idx: 4 },
             ]
+        );
+    }
+
+    #[test]
+    fn overnight_entry_is_checked_into_the_next_day() {
+        // #2 runs 2300 to 0100 the next day; #3 starts at 2330 and overlaps it.
+        let entries = vec![
+            timed(1, "2100", "2300"),
+            entry(2, 8, Some("2300"), Some("0100"), 2.0),
+            entry(3, 8, Some("2330"), Some("2345"), 0.25),
+        ];
+        let notes = &audit(&entries, None)[0].notes;
+        assert_eq!(
+            notes,
+            &vec![Note::Overlap {
+                first: 2,
+                second: 3,
+                from: 23 * 60 + 30,
+                to: 23 * 60 + 45
+            }]
+        );
+    }
+
+    #[test]
+    fn overnight_overlap_describes_next_day_times() {
+        let note = Note::Overlap {
+            first: 1,
+            second: 2,
+            from: 23 * 60 + 30,
+            to: 24 * 60 + 30,
+        };
+        assert_eq!(note.describe(), "#2 overlaps #1 by 1h 00m (2330-0030+1)");
+    }
+
+    #[test]
+    fn end_far_before_start_is_still_missing_times() {
+        // 1000 -> 0900 would be 23h overnight: over the cap, so not a valid span.
+        let entries = vec![entry(1, 8, Some("1000"), Some("0900"), 1.0)];
+        assert_eq!(
+            audit(&entries, None)[0].notes,
+            vec![Note::MissingTimes { idx: 1 }]
         );
     }
 

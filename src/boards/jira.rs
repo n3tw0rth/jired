@@ -52,18 +52,11 @@ struct JiraIssue {
 struct JiraIssueFields {
     summary: String,
     status: JiraStatus,
-    assignee: Option<JiraAssignee>,
 }
 
 #[derive(Deserialize)]
 struct JiraStatus {
     name: String,
-}
-
-#[derive(Deserialize)]
-struct JiraAssignee {
-    #[serde(rename = "displayName")]
-    display_name: String,
 }
 
 #[async_trait]
@@ -110,10 +103,6 @@ impl Board for JiraBoard {
         let jql = task_search_jql(project_id, query);
         self.run_jql(&jql, 100).await
     }
-
-    fn platform_name(&self) -> &str {
-        "Jira"
-    }
 }
 
 impl JiraBoard {
@@ -125,7 +114,7 @@ impl JiraBoard {
             .get(&url)
             .query(&[
                 ("jql", jql),
-                ("fields", "summary,status,assignee"),
+                ("fields", "summary,status"),
                 ("maxResults", max_str.as_str()),
             ])
             .header("Authorization", &self.auth_header)
@@ -155,7 +144,6 @@ impl JiraBoard {
                 key: i.key,
                 title: i.fields.summary,
                 status: i.fields.status.name,
-                assignee: i.fields.assignee.map(|a| a.display_name),
             })
             .collect())
     }

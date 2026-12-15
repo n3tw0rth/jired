@@ -66,24 +66,56 @@ pub fn format_minutes(minutes: u32) -> String {
     format!("{}h {:02}m", minutes / 60, minutes % 60)
 }
 
-pub fn hhmm_diff_hours(start: &str, stop: &str) -> Result<f32> {
-    let start_mins = hhmm_to_minutes(start)
-        .ok_or_else(|| KlockError::SessionError(format!("Invalid start time '{start}'.")))?;
-    let stop_mins = hhmm_to_minutes(stop)
-        .ok_or_else(|| KlockError::SessionError(format!("Invalid stop time '{stop}'.")))?;
+pub const MINUTES_PER_DAY: u32 = 24 * 60;
 
-    if stop_mins == start_mins {
-        return Err(KlockError::SessionError(format!(
-            "Start and stop are both {start}: under 1 minute, which Jira rejects. Stop at a later time."
-        )));
-    }
-    if stop_mins < start_mins {
-        return Err(KlockError::SessionError(
-            "Stop time must be after start time.".to_string(),
+/// Longest entry that may end the next day. Anything longer with an end before the
+/// start is far more likely a typo than an overnight session.
+pub const MAX_OVERNIGHT_MINUTES: u32 = 12 * 60;
+
+/// Whether an entry from `start` to `end` ends the next day (end is before start).
+pub fn crosses_midnight(start: &str, end: &str) -> bool {
+    matches!((hhmm_to_minutes(start), hhmm_to_minutes(end)), (Some(s), Some(e)) if e < s)
+}
+
+/// Minutes from `start` to `end`. An end before the start means the next day, if that
+/// is at most `MAX_OVERNIGHT_MINUTES`. The error is a plain message for the caller to wrap.
+pub fn span_minutes(start: &str, end: &str) -> std::result::Result<u32, String> {
+    let s = hhmm_to_minutes(start).ok_or_else(|| format!("Invalid start time '{start}'."))?;
+    let e = hhmm_to_minutes(end).ok_or_else(|| format!("Invalid end time '{end}'."))?;
+    if e == s {
+        return Err(format!(
+            "Start and end are both {start}: under 1 minute, which Jira rejects."
         ));
     }
+    if e > s {
+        return Ok(e - s);
+    }
+    let overnight = MINUTES_PER_DAY - s + e;
+    if overnight > MAX_OVERNIGHT_MINUTES {
+        return Err(format!(
+            "End {end} is before start {start}. Past midnight that would be {}; entries past midnight must be {} or less.",
+            format_minutes(overnight),
+            format_minutes(MAX_OVERNIGHT_MINUTES)
+        ));
+    }
+    Ok(overnight)
+}
 
-    Ok((stop_mins - start_mins) as f32 / 60.0)
+pub fn hhmm_diff_hours(start: &str, stop: &str) -> Result<f32> {
+    span_minutes(start, stop)
+        .map(|m| m as f32 / 60.0)
+        .map_err(KlockError::SessionError)
+}
+
+/// "HHMM-HHMM" for display, with "+1" when the end is the next day.
+pub fn format_span(start: Option<&str>, end: Option<&str>) -> String {
+    let next_day = matches!((start, end), (Some(s), Some(e)) if crosses_midnight(s, e));
+    format!(
+        "{}-{}{}",
+        start.unwrap_or("????"),
+        end.unwrap_or("????"),
+        if next_day { "+1" } else { "" }
+    )
 }
 
 #[cfg(feature = "tui")]
@@ -113,8 +145,33 @@ mod tests {
     }
 
     #[test]
-    fn diff_rejects_backwards() {
+    fn diff_wraps_past_midnight() {
+        assert!((hhmm_diff_hours("2300", "0130").unwrap() - 2.5).abs() < 1e-3);
+        assert!((hhmm_diff_hours("2359", "0000").unwrap() - 1.0 / 60.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn diff_rejects_long_overnight() {
+        // 11:00 -> 09:00 next day is 22h: a typo, not a session.
         assert!(hhmm_diff_hours("1100", "0900").is_err());
+        // 12h exactly is allowed, a minute more is not.
+        assert!(hhmm_diff_hours("2000", "0800").is_ok());
+        assert!(hhmm_diff_hours("2000", "0801").is_err());
+    }
+
+    #[test]
+    fn crosses_midnight_only_when_end_is_before_start() {
+        assert!(crosses_midnight("2300", "0100"));
+        assert!(!crosses_midnight("0900", "1000"));
+        assert!(!crosses_midnight("0900", "0900"));
+        assert!(!crosses_midnight("now", "0100"));
+    }
+
+    #[test]
+    fn span_marks_next_day() {
+        assert_eq!(format_span(Some("2300"), Some("0100")), "2300-0100+1");
+        assert_eq!(format_span(Some("0900"), Some("1000")), "0900-1000");
+        assert_eq!(format_span(None, Some("1000")), "????-1000");
     }
 
     #[test]

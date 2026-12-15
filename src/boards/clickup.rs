@@ -56,7 +56,6 @@ struct ClickUpStatus {
 #[derive(Deserialize)]
 struct ClickUpAssignee {
     id: u64,
-    username: String,
 }
 
 #[derive(Deserialize)]
@@ -93,6 +92,22 @@ impl ClickUpBoard {
             .map_err(|e| KlockError::NetworkError(e.to_string()))?;
         Ok(result.user.id)
     }
+}
+
+/// Query for the team task search: my open tasks in the project's space.
+fn task_query(space_id: &str, query: &str, my_id: u64) -> Vec<(&'static str, String)> {
+    let mut q = vec![
+        ("assignees[]", my_id.to_string()),
+        ("include_closed", "false".to_string()),
+    ];
+    if !space_id.is_empty() {
+        q.push(("space_ids[]", space_id.to_string()));
+    }
+    let query = query.trim();
+    if !query.is_empty() {
+        q.push(("query", query.to_string()));
+    }
+    q
 }
 
 /// A task belongs in the picker if it is assigned to me and its status is not done or closed.
@@ -139,18 +154,13 @@ impl Board for ClickUpBoard {
             .collect())
     }
 
-    async fn search_tasks(&self, _project_id: &str, query: &str) -> Result<Vec<RemoteTask>> {
+    async fn search_tasks(&self, project_id: &str, query: &str) -> Result<Vec<RemoteTask>> {
         let my_id = self.current_user_id().await?;
         let url = format!("https://api.clickup.com/api/v2/team/{}/task", self.team_id);
-        let my_id_str = my_id.to_string();
         let resp = self
             .client
             .get(&url)
-            .query(&[
-                ("query", query.trim()),
-                ("assignees[]", my_id_str.as_str()),
-                ("include_closed", "false"),
-            ])
+            .query(&task_query(project_id, query, my_id))
             .header("Authorization", &self.api_token)
             .send()
             .await
@@ -178,13 +188,8 @@ impl Board for ClickUpBoard {
                 key: t.id,
                 title: t.name,
                 status: t.status.status,
-                assignee: t.assignees.into_iter().next().map(|a| a.username),
             })
             .collect())
-    }
-
-    fn platform_name(&self) -> &str {
-        "ClickUp"
     }
 }
 
@@ -235,6 +240,30 @@ mod tests {
         );
         assert!(!is_my_open_task(&other, 7));
         assert!(!is_my_open_task(&unassigned, 7));
+    }
+
+    #[test]
+    fn query_limits_to_my_open_tasks_in_the_space() {
+        assert_eq!(
+            task_query("901", " login ", 7),
+            vec![
+                ("assignees[]", "7".to_string()),
+                ("include_closed", "false".to_string()),
+                ("space_ids[]", "901".to_string()),
+                ("query", "login".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn query_skips_blank_space_and_search_text() {
+        assert_eq!(
+            task_query("", "  ", 7),
+            vec![
+                ("assignees[]", "7".to_string()),
+                ("include_closed", "false".to_string()),
+            ]
+        );
     }
 
     #[test]

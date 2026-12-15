@@ -1,5 +1,6 @@
 pub mod add;
 pub mod auth;
+pub mod history;
 pub mod log;
 pub mod pending;
 pub mod remove;

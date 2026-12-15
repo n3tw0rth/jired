@@ -4,8 +4,8 @@ use crate::boards::build_board;
 use crate::config;
 use crate::error::{KlockError, Result};
 use crate::services::projects::{
-    clock_options_for, derive_jira_clock_from_board, link_board_to_project, link_clock_to_project,
-    ClockOption,
+    clock_options_for, derive_jira_clock_from_board, double_clock_warning, link_board_to_project,
+    link_clock_to_project, ClockOption,
 };
 use crate::session::{fuzzy_select, prompt_select, prompt_text};
 
@@ -116,6 +116,9 @@ pub async fn handle(project_code: Option<String>, search_string: Option<String>)
             selected_id.bold(),
             code.bold()
         );
+        if let Some(warning) = double_clock_warning(&cfg, &code) {
+            println!("{} {}", "!".yellow(), warning);
+        }
     }
 
     Ok(())

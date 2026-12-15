@@ -9,7 +9,7 @@ use crate::tui::messages::ServiceResult;
 
 pub enum Event {
     Key(crossterm::event::KeyEvent),
-    Resize(u16, u16),
+    Resize,
     Tick,
     Service(ServiceResult),
 }
@@ -35,7 +35,7 @@ impl EventBus {
         tokio::select! {
             ev = self.events.next() => match ev {
                 Some(Ok(CtEvent::Key(k))) => Some(Event::Key(k)),
-                Some(Ok(CtEvent::Resize(w, h))) => Some(Event::Resize(w, h)),
+                Some(Ok(CtEvent::Resize(_, _))) => Some(Event::Resize),
                 Some(Ok(_)) => Some(Event::Tick),
                 Some(Err(_)) => None,
                 None => None,

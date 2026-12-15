@@ -131,7 +131,7 @@ impl App {
     pub fn on_event(&mut self, ev: Event) {
         match ev {
             Event::Tick => self.tick(),
-            Event::Resize(_, _) => {}
+            Event::Resize => {}
             Event::Key(key) => self.on_key(key),
             Event::Service(msg) => self.on_service(msg),
         }

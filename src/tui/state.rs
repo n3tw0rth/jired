@@ -68,16 +68,11 @@ pub fn clamp_table_state(state: &mut TableState, len: usize) {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SettingsFocus {
+    #[default]
     Boards,
     Clocks,
-}
-
-impl Default for SettingsFocus {
-    fn default() -> Self {
-        SettingsFocus::Boards
-    }
 }
 
 #[derive(Debug, Default)]

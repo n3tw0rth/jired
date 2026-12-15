@@ -1,10 +1,10 @@
 use async_trait::async_trait;
 use base64::{engine::general_purpose::STANDARD, Engine};
-use chrono::{NaiveDate, TimeZone};
-use reqwest::Client;
+use chrono::{DateTime, FixedOffset, NaiveDate};
+use reqwest::{Client, Method};
 use serde::{Deserialize, Serialize};
 
-use super::{Clock, TimeEntry};
+use super::{entry_seconds, entry_start, Clock, TimeEntry};
 use crate::error::{KlockError, Result};
 
 pub struct JiraClock {
@@ -60,7 +60,14 @@ struct WorklogPage {
 }
 
 #[derive(Deserialize)]
+struct CreatedWorklog {
+    id: String,
+}
+
+#[derive(Deserialize)]
 struct WorklogEntry {
+    #[serde(default)]
+    id: String,
     author: Option<WorklogAuthor>,
     #[serde(rename = "timeSpentSeconds")]
     time_spent_seconds: i64,
@@ -148,45 +155,74 @@ impl JiraClock {
     }
 }
 
-#[async_trait]
-impl Clock for JiraClock {
-    async fn log_time(&self, entry: &TimeEntry) -> Result<()> {
-        let seconds = worklog_seconds(entry.hours)?;
-
-        let started = worklog_started(entry.date, entry.start_time.as_deref())?;
-
-        let body = WorklogBody {
-            time_spent_seconds: seconds,
-            started,
-            comment: serde_json::json!({
-                "type": "doc",
-                "version": 1,
-                "content": [{"type": "paragraph", "content": [{"type": "text", "text": entry.description}]}]
-            }),
-        };
-
-        let url = format!(
-            "{}/rest/api/3/issue/{}/worklog",
-            self.base_url, entry.task_id
-        );
-        let resp = self
+impl JiraClock {
+    /// Sends a worklog write (POST/PUT/DELETE) and returns the response body.
+    async fn write(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<&WorklogBody>,
+    ) -> Result<String> {
+        let url = format!("{}{path}", self.base_url);
+        let mut req = self
             .client
-            .post(&url)
+            .request(method.clone(), &url)
             .header("Authorization", &self.auth_header)
-            .header("Content-Type", "application/json")
-            .json(&body)
+            .header("Accept", "application/json");
+        if let Some(b) = body {
+            req = req.json(b);
+        }
+        let resp = req
             .send()
             .await
             .map_err(|e| KlockError::NetworkError(e.to_string()))?;
-
-        if !resp.status().is_success() {
+        let status = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        if !status.is_success() {
             return Err(KlockError::PlatformError(format!(
-                "Jira worklog failed {}: {}",
-                resp.status(),
-                resp.text().await.unwrap_or_default()
+                "Jira {method} {path} failed {status}: {text}"
             )));
         }
-        Ok(())
+        Ok(text)
+    }
+}
+
+#[async_trait]
+impl Clock for JiraClock {
+    async fn log_time(&self, entry: &TimeEntry) -> Result<String> {
+        let body = worklog_body(entry)?;
+        let path = format!("/rest/api/3/issue/{}/worklog", entry.task_id);
+        let text = self.write(Method::POST, &path, Some(&body)).await?;
+        let created: CreatedWorklog = serde_json::from_str(&text).map_err(|e| {
+            KlockError::PlatformError(format!(
+                "Jira created the worklog but its ID could not be read ({e}). Check the issue before pushing again."
+            ))
+        })?;
+        Ok(created.id)
+    }
+
+    async fn find_existing(&self, entry: &TimeEntry) -> Result<Option<String>> {
+        let started = entry_start(entry.date, entry.start_time.as_deref())?.fixed_offset();
+        let seconds = entry_seconds(entry.hours)?;
+        let me: Myself = self.get_json("/rest/api/3/myself", &[]).await?;
+        let worklogs = self.worklogs_near(&entry.task_id, entry.date).await?;
+        Ok(matching_worklog(
+            &worklogs,
+            &me.account_id,
+            started,
+            seconds,
+        ))
+    }
+
+    async fn update_time(&self, remote_id: &str, entry: &TimeEntry) -> Result<()> {
+        let body = worklog_body(entry)?;
+        let path = format!("/rest/api/3/issue/{}/worklog/{remote_id}", entry.task_id);
+        self.write(Method::PUT, &path, Some(&body)).await.map(drop)
+    }
+
+    async fn delete_time(&self, remote_id: &str, entry: &TimeEntry) -> Result<()> {
+        let path = format!("/rest/api/3/issue/{}/worklog/{remote_id}", entry.task_id);
+        self.write(Method::DELETE, &path, None).await.map(drop)
     }
 
     async fn get_logged_time(&self, date: NaiveDate) -> Result<f32> {
@@ -198,10 +234,45 @@ impl Clock for JiraClock {
         }
         Ok(total_seconds as f32 / 3600.0)
     }
+}
 
-    fn platform_name(&self) -> &str {
-        "Jira"
-    }
+fn worklog_body(entry: &TimeEntry) -> Result<WorklogBody> {
+    let seconds = entry_seconds(entry.hours)?;
+    let started = entry_start(entry.date, entry.start_time.as_deref())?;
+    Ok(WorklogBody {
+        time_spent_seconds: seconds,
+        started: format_started(started.fixed_offset()),
+        comment: serde_json::json!({
+            "type": "doc",
+            "version": 1,
+            "content": [{"type": "paragraph", "content": [{"type": "text", "text": entry.description}]}]
+        }),
+    })
+}
+
+/// Jira's `started` format, e.g. `2026-12-08T09:00:00.000+0530`.
+fn format_started(t: DateTime<FixedOffset>) -> String {
+    t.format("%Y-%m-%dT%H:%M:%S%.3f%z").to_string()
+}
+
+fn parse_started(s: &str) -> Option<DateTime<FixedOffset>> {
+    DateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S%.3f%z").ok()
+}
+
+/// ID of my worklog that starts at the same instant (in any time zone) and has the
+/// same length. Jira shows `started` in the user's profile time zone, so compare instants.
+fn matching_worklog(
+    worklogs: &[WorklogEntry],
+    account_id: &str,
+    started: DateTime<FixedOffset>,
+    seconds: i64,
+) -> Option<String> {
+    worklogs
+        .iter()
+        .filter(|w| w.author.as_ref().and_then(|a| a.account_id.as_deref()) == Some(account_id))
+        .filter(|w| w.time_spent_seconds == seconds)
+        .find(|w| parse_started(&w.started) == Some(started))
+        .map(|w| w.id.clone())
 }
 
 fn worklog_jql(date: NaiveDate) -> String {
@@ -236,60 +307,6 @@ fn my_seconds_on(worklogs: &[WorklogEntry], account_id: &str, date: NaiveDate) -
         .sum()
 }
 
-/// Worklog length in seconds, rounded to whole minutes.
-///
-/// `hours` is an f32, so `hours * 3600` can land just under the real value
-/// (63 min -> 3779 s). Casting that truncates; rounding to the minute doesn't.
-/// Jira rejects worklogs under 1 minute, so those error here instead.
-fn worklog_seconds(hours: f32) -> Result<i64> {
-    let minutes = (f64::from(hours) * 60.0).round();
-    if !minutes.is_finite() || minutes < 1.0 {
-        return Err(KlockError::PlatformError(format!(
-            "Entry is under 1 minute ({hours}h); Jira needs at least 1 minute. Fix it with `klock pending edit <idx> --hours H` or remove it."
-        )));
-    }
-    Ok(minutes as i64 * 60)
-}
-
-/// Builds the worklog `started` timestamp. Errors instead of guessing when the
-/// start time is missing or invalid, so a bad entry never becomes a 09:00 worklog.
-fn worklog_started(date: NaiveDate, start_time: Option<&str>) -> Result<String> {
-    let raw = start_time.ok_or_else(|| {
-        KlockError::PlatformError(
-            "Entry has no start time. Set one with `klock pending edit <idx> --start HHMM`."
-                .to_string(),
-        )
-    })?;
-    let (hour, minute) = parse_hhmm(raw).ok_or_else(|| {
-        KlockError::PlatformError(format!(
-            "Invalid start time '{raw}'. Fix it with `klock pending edit <idx> --start HHMM`."
-        ))
-    })?;
-
-    let naive = date
-        .and_hms_opt(hour, minute, 0)
-        .ok_or_else(|| KlockError::PlatformError(format!("Invalid time {hour:02}{minute:02}")))?;
-
-    chrono::Local
-        .from_local_datetime(&naive)
-        .single()
-        .map(|dt| dt.format("%Y-%m-%dT%H:%M:%S.000%z").to_string())
-        .ok_or_else(|| KlockError::PlatformError("Could not localize start datetime".to_string()))
-}
-
-fn parse_hhmm(s: &str) -> Option<(u32, u32)> {
-    if s.len() != 4 || !s.chars().all(|c| c.is_ascii_digit()) {
-        return None;
-    }
-    let h = s.get(0..2)?.parse::<u32>().ok()?;
-    let m = s.get(2..4)?.parse::<u32>().ok()?;
-    if h < 24 && m < 60 {
-        Some((h, m))
-    } else {
-        None
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -300,6 +317,7 @@ mod tests {
 
     fn worklog(account: Option<&str>, started: &str, seconds: i64) -> WorklogEntry {
         WorklogEntry {
+            id: format!("{account:?}-{started}"),
             author: Some(WorklogAuthor {
                 account_id: account.map(String::from),
             }),
@@ -355,51 +373,96 @@ mod tests {
         assert!(page.next_page_token.is_none());
     }
 
-    #[test]
-    fn seconds_are_exact_for_every_whole_minute() {
-        for m in 1..24 * 60 {
-            let hours = m as f32 / 60.0;
-            assert_eq!(
-                worklog_seconds(hours).unwrap(),
-                i64::from(m) * 60,
-                "{m} min"
-            );
-        }
+    fn at(s: &str) -> DateTime<FixedOffset> {
+        parse_started(s).unwrap()
     }
 
     #[test]
-    fn seconds_round_to_nearest_minute() {
-        // 1.33 h = 79.8 min -> 80 min.
-        assert_eq!(worklog_seconds(1.33).unwrap(), 80 * 60);
-        // 0.0125 h = 0.75 min -> 1 min.
-        assert_eq!(worklog_seconds(0.0125).unwrap(), 60);
+    fn started_round_trips_jira_format() {
+        let s = "2026-12-08T09:00:00.000+0530";
+        assert_eq!(format_started(at(s)), s);
+        assert!(parse_started("2026-12-08 09:00").is_none());
     }
 
     #[test]
-    fn seconds_reject_under_one_minute() {
-        assert!(worklog_seconds(0.0).is_err());
-        assert!(worklog_seconds(0.005).is_err());
-        assert!(worklog_seconds(-1.0).is_err());
-        assert!(worklog_seconds(f32::NAN).is_err());
-        assert!(worklog_seconds(f32::INFINITY).is_err());
+    fn finds_my_worklog_with_same_start_and_length() {
+        let mut mine = worklog(Some("me"), "2026-12-08T09:00:00.000+0530", 3600);
+        mine.id = "500".into();
+        let logs = vec![
+            worklog(Some("someone"), "2026-12-08T09:00:00.000+0530", 3600),
+            worklog(Some("me"), "2026-12-08T09:00:00.000+0530", 1800),
+            worklog(Some("me"), "2026-12-08T09:30:00.000+0530", 3600),
+            mine,
+        ];
+        assert_eq!(
+            matching_worklog(&logs, "me", at("2026-12-08T09:00:00.000+0530"), 3600).as_deref(),
+            Some("500")
+        );
     }
 
     #[test]
-    fn started_uses_start_time() {
-        let s = worklog_started(date(), Some("0930")).unwrap();
-        assert!(s.starts_with("2026-12-08T09:30:00.000"), "{s}");
+    fn match_compares_instants_across_time_zones() {
+        // Jira shows the worklog in the profile's zone (UTC here); klock posted +0530.
+        let mut w = worklog(Some("me"), "2026-12-08T03:30:00.000+0000", 3600);
+        w.id = "501".into();
+        assert_eq!(
+            matching_worklog(&[w], "me", at("2026-12-08T09:00:00.000+0530"), 3600).as_deref(),
+            Some("501")
+        );
     }
 
     #[test]
-    fn started_rejects_missing() {
-        assert!(worklog_started(date(), None).is_err());
+    fn no_match_returns_none() {
+        let logs = vec![worklog(Some("me"), "2026-12-08T10:00:00.000+0530", 3600)];
+        assert!(matching_worklog(&logs, "me", at("2026-12-08T09:00:00.000+0530"), 3600).is_none());
+        assert!(matching_worklog(&[], "me", at("2026-12-08T09:00:00.000+0530"), 3600).is_none());
     }
 
     #[test]
-    fn started_rejects_now_and_garbage() {
-        assert!(worklog_started(date(), Some("now")).is_err());
-        assert!(worklog_started(date(), Some("")).is_err());
-        assert!(worklog_started(date(), Some("2500")).is_err());
-        assert!(worklog_started(date(), Some("+930")).is_err());
+    fn created_worklog_id_parses() {
+        let w: CreatedWorklog =
+            serde_json::from_str(r#"{"id":"10500","issueId":"10001","timeSpentSeconds":3600}"#)
+                .unwrap();
+        assert_eq!(w.id, "10500");
+    }
+
+    #[test]
+    fn body_uses_rounded_seconds_and_local_start() {
+        let entry = TimeEntry {
+            task_id: "10001".into(),
+            issue_key: Some("JP-1".into()),
+            project_name: None,
+            hours: 63.0 / 60.0,
+            description: "Did things".into(),
+            date: date(),
+            start_time: Some("2330".into()),
+            end_time: Some("0033".into()),
+        };
+        let body = worklog_body(&entry).unwrap();
+        assert_eq!(body.time_spent_seconds, 63 * 60);
+        assert!(
+            body.started.starts_with("2026-12-08T23:30:00.000"),
+            "{}",
+            body.started
+        );
+        assert_eq!(
+            body.comment["content"][0]["content"][0]["text"],
+            "Did things"
+        );
+    }
+
+    #[test]
+    fn body_rejects_missing_start() {
+        let entry = TimeEntry {
+            task_id: "10001".into(),
+            issue_key: None,
+            project_name: None,
+            hours: 1.0,
+            description: String::new(),
+            date: date(),
+            start_time: None,
+            end_time: None,
+        };
+        assert!(worklog_body(&entry).is_err());
     }
 }
