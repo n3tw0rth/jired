@@ -54,7 +54,7 @@ klock history          # 6. See what was pushed; fix it with `history edit/delet
 ## How it works
 
 - A project links to one or more **boards** (Jira, ClickUp) for ticket search and one or more **clocks** (Jira Worklog, Clockify) for time logging.
-- `klock start` lists only tickets assigned to you that aren't done. Jira: `assignee = currentUser() AND statusCategory != Done`. ClickUp: your tasks in the project's space, without done or closed statuses. A blank search lists all of them.
+- `klock start` lists only tickets assigned to you that aren't done. Jira: `assignee = currentUser() AND statusCategory != Done`. ClickUp: your tasks in the project's space, without done or closed statuses. A blank search lists all of them. In Jira, the search is plain words: punctuation such as `( ) [ ] : * ? " -` is ignored, so wildcards and search operators don't work.
 - `klock stop` does not post anywhere — it queues a single pending entry per session, carrying the list of clocks it should fan out to.
 - An end time before the start time means the session ended after midnight. The entry is logged on the start date. Entries that go past midnight can be at most 12 hours, so a mistyped stop time is rejected instead of becoming a 23-hour entry.
 - `klock pending list` groups entries by date and shows the daily total, overlaps, gaps, and the time already logged on each clock.

@@ -154,23 +154,36 @@ impl JiraBoard {
 fn task_search_jql(project_id: &str, query: &str) -> String {
     let mut jql =
         format!("project = {project_id} AND assignee = currentUser() AND statusCategory != Done");
-    let query = query.trim();
-    if !query.is_empty() {
-        jql.push_str(&format!(" AND text ~ \"{}\"", escape_jql_string(query)));
+    let words = search_words(query);
+    if !words.is_empty() {
+        jql.push_str(&format!(" AND text ~ \"{words}\""));
     }
     jql
 }
 
-/// Escapes text for a double-quoted JQL string: `\` → `\\`, `"` → `\"`.
-fn escape_jql_string(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for c in s.chars() {
-        if c == '"' || c == '\\' {
-            out.push('\\');
-        }
-        out.push(c);
-    }
-    out
+/// Turns the picker query into plain words for `text ~`.
+///
+/// Jira parses that string as a Lucene query, so `+ - & | ! ( ) { } [ ] ^ ~ * ? : /`,
+/// quotes and backslashes can make it fail or change what it matches. Only letters,
+/// digits, `.`, `_` and `'` are kept; everything else becomes a space. Jira's
+/// tokenizer splits words on those characters anyway. The words are lowercased so
+/// `AND`, `OR` and `NOT` are not read as operators (text search ignores case).
+/// No `"` or `\` survives, so the result is safe inside a double-quoted JQL string.
+fn search_words(query: &str) -> String {
+    let kept: String = query
+        .chars()
+        .map(|c| {
+            if c.is_alphanumeric() || matches!(c, '.' | '_' | '\'') {
+                c
+            } else {
+                ' '
+            }
+        })
+        .collect();
+    kept.to_lowercase()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 #[cfg(test)]
@@ -199,16 +212,50 @@ mod tests {
     }
 
     #[test]
-    fn quotes_and_backslashes_are_escaped() {
-        assert_eq!(escape_jql_string(r#"say "hi""#), r#"say \"hi\""#);
-        assert_eq!(escape_jql_string(r"C:\temp"), r"C:\\temp");
-        assert_eq!(escape_jql_string(r#"\""#), r#"\\\""#);
-        assert_eq!(escape_jql_string("plain text"), "plain text");
+    fn plain_words_are_kept() {
+        assert_eq!(search_words("login bug"), "login bug");
+        assert_eq!(search_words("v1.2.3 user_id don't"), "v1.2.3 user_id don't");
+        assert_eq!(search_words("Größe änderung"), "größe änderung");
+    }
+
+    #[test]
+    fn lucene_special_characters_become_spaces() {
+        assert_eq!(
+            search_words("fix (login) [api]: crash! {x}"),
+            "fix login api crash x"
+        );
+        assert_eq!(
+            search_words("-urgent +auth a&&b c||d"),
+            "urgent auth a b c d"
+        );
+        assert_eq!(
+            search_words("log* te?t ~fuzzy^2 a/b"),
+            "log te t fuzzy 2 a b"
+        );
+    }
+
+    #[test]
+    fn quotes_and_backslashes_are_removed() {
+        assert_eq!(search_words(r#"say "hi"#), "say hi");
+        assert_eq!(search_words(r"C:\temp"), "c temp");
+        assert_eq!(search_words(r#"\""#), "");
+    }
+
+    #[test]
+    fn operator_words_are_lowercased() {
+        assert_eq!(search_words("fix AND"), "fix and");
+        assert_eq!(search_words("NOT login OR signup"), "not login or signup");
+    }
+
+    #[test]
+    fn query_of_only_special_characters_lists_all_my_open_issues() {
+        let expected = "project = 10001 AND assignee = currentUser() AND statusCategory != Done";
+        assert_eq!(task_search_jql("10001", "!!! () *"), expected);
     }
 
     #[test]
     fn quote_in_query_cannot_end_the_string_early() {
         assert!(task_search_jql("10001", r#"x" OR project = OTHER"#)
-            .ends_with(r#"AND text ~ "x\" OR project = OTHER""#));
+            .ends_with(r#"AND text ~ "x or project other""#));
     }
 }
