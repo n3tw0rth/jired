@@ -466,3 +466,314 @@ mod tests {
         assert!(worklog_body(&entry).is_err());
     }
 }
+
+/// HTTP tests against a local mock server (no real Jira).
+#[cfg(test)]
+mod http_tests {
+    use super::*;
+    use serde_json::json;
+    use wiremock::matchers::{body_partial_json, header, method, path, query_param};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    const ISSUE: &str = "/rest/api/3/issue/10001/worklog";
+
+    fn date() -> NaiveDate {
+        NaiveDate::from_ymd_opt(2026, 12, 8).unwrap()
+    }
+
+    fn entry() -> TimeEntry {
+        TimeEntry {
+            task_id: "10001".into(),
+            issue_key: Some("JP-1".into()),
+            project_name: Some("Project".into()),
+            hours: 1.5,
+            description: "Did things".into(),
+            date: date(),
+            start_time: Some("0900".into()),
+            end_time: Some("1030".into()),
+        }
+    }
+
+    /// `started` as klock sends it for `entry()`, in the test machine's time zone.
+    fn started() -> String {
+        format_started(entry_start(date(), Some("0900")).unwrap().fixed_offset())
+    }
+
+    async fn clock(server: &MockServer) -> JiraClock {
+        JiraClock::new(server.uri(), "me@example.invalid".into(), "token".into())
+    }
+
+    fn basic_auth() -> String {
+        format!("Basic {}", STANDARD.encode("me@example.invalid:token"))
+    }
+
+    async fn mock_myself(server: &MockServer) {
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/myself"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "accountId": "me" })))
+            .mount(server)
+            .await;
+    }
+
+    fn worklog_json(id: &str, account: &str, started: &str, seconds: i64) -> serde_json::Value {
+        json!({
+            "id": id,
+            "author": { "accountId": account },
+            "started": started,
+            "timeSpentSeconds": seconds
+        })
+    }
+
+    #[tokio::test]
+    async fn log_time_posts_worklog_and_returns_its_id() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path(ISSUE))
+            .and(header("Authorization", basic_auth().as_str()))
+            .and(body_partial_json(json!({
+                "timeSpentSeconds": 5400,
+                "started": started(),
+                "comment": { "type": "doc", "version": 1 }
+            })))
+            .respond_with(ResponseTemplate::new(201).set_body_json(json!({ "id": "777" })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let id = clock(&server).await.log_time(&entry()).await.unwrap();
+        assert_eq!(id, "777");
+    }
+
+    #[tokio::test]
+    async fn log_time_reports_jira_error_status_and_body() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path(ISSUE))
+            .respond_with(ResponseTemplate::new(400).set_body_string("Worklog must not be null"))
+            .mount(&server)
+            .await;
+
+        let err = clock(&server)
+            .await
+            .log_time(&entry())
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("400"), "{err}");
+        assert!(err.contains("Worklog must not be null"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn log_time_without_id_in_response_says_to_check_jira() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path(ISSUE))
+            .respond_with(ResponseTemplate::new(201).set_body_string("{}"))
+            .mount(&server)
+            .await;
+
+        let err = clock(&server)
+            .await
+            .log_time(&entry())
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("Check the issue"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn find_existing_returns_my_matching_worklog() {
+        let server = MockServer::start().await;
+        mock_myself(&server).await;
+        let (after, before) = started_window_ms(date());
+        Mock::given(method("GET"))
+            .and(path(ISSUE))
+            .and(query_param("startedAfter", after.to_string()))
+            .and(query_param("startedBefore", before.to_string()))
+            .and(query_param("startAt", "0"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "startAt": 0,
+                "total": 3,
+                "worklogs": [
+                    worklog_json("1", "someone-else", &started(), 5400),
+                    worklog_json("2", "me", &started(), 3600),
+                    worklog_json("3", "me", &started(), 5400)
+                ]
+            })))
+            .mount(&server)
+            .await;
+
+        let found = clock(&server).await.find_existing(&entry()).await.unwrap();
+        assert_eq!(found.as_deref(), Some("3"));
+    }
+
+    #[tokio::test]
+    async fn find_existing_reads_every_worklog_page() {
+        let server = MockServer::start().await;
+        mock_myself(&server).await;
+        Mock::given(method("GET"))
+            .and(path(ISSUE))
+            .and(query_param("startAt", "0"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "startAt": 0,
+                "total": 2,
+                "worklogs": [worklog_json("1", "me", &started(), 60)]
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(ISSUE))
+            .and(query_param("startAt", "1"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "startAt": 1,
+                "total": 2,
+                "worklogs": [worklog_json("2", "me", &started(), 5400)]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let found = clock(&server).await.find_existing(&entry()).await.unwrap();
+        assert_eq!(found.as_deref(), Some("2"));
+    }
+
+    #[tokio::test]
+    async fn find_existing_returns_none_when_nothing_matches() {
+        let server = MockServer::start().await;
+        mock_myself(&server).await;
+        Mock::given(method("GET"))
+            .and(path(ISSUE))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "startAt": 0,
+                "total": 0,
+                "worklogs": []
+            })))
+            .mount(&server)
+            .await;
+
+        let found = clock(&server).await.find_existing(&entry()).await.unwrap();
+        assert_eq!(found, None);
+    }
+
+    #[tokio::test]
+    async fn find_existing_fails_when_lookup_fails() {
+        let server = MockServer::start().await;
+        mock_myself(&server).await;
+        Mock::given(method("GET"))
+            .and(path(ISSUE))
+            .respond_with(ResponseTemplate::new(500))
+            .mount(&server)
+            .await;
+
+        assert!(clock(&server).await.find_existing(&entry()).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn update_time_puts_new_times() {
+        let server = MockServer::start().await;
+        Mock::given(method("PUT"))
+            .and(path(format!("{ISSUE}/777")))
+            .and(body_partial_json(json!({
+                "timeSpentSeconds": 5400,
+                "started": started()
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "id": "777" })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        clock(&server)
+            .await
+            .update_time("777", &entry())
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn delete_time_deletes_the_worklog() {
+        let server = MockServer::start().await;
+        Mock::given(method("DELETE"))
+            .and(path(format!("{ISSUE}/777")))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        clock(&server)
+            .await
+            .delete_time("777", &entry())
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn delete_time_reports_missing_worklog() {
+        let server = MockServer::start().await;
+        Mock::given(method("DELETE"))
+            .and(path(format!("{ISSUE}/777")))
+            .respond_with(ResponseTemplate::new(404))
+            .mount(&server)
+            .await;
+
+        let err = clock(&server)
+            .await
+            .delete_time("777", &entry())
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("404"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn logged_time_sums_my_worklogs_across_search_pages() {
+        let server = MockServer::start().await;
+        mock_myself(&server).await;
+        let jql = worklog_jql(date());
+        // Page 1 has no token in the request; page 2 is asked for with the token.
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/search/jql"))
+            .and(query_param("jql", jql.as_str()))
+            .and(query_param("nextPageToken", "p2"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "issues": [{ "id": "10002" }]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/search/jql"))
+            .and(query_param("jql", jql.as_str()))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "issues": [{ "id": "10001" }],
+                "nextPageToken": "p2"
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(ISSUE))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "startAt": 0,
+                "total": 3,
+                "worklogs": [
+                    worklog_json("1", "me", "2026-12-08T09:00:00.000+0530", 3600),
+                    worklog_json("2", "someone-else", "2026-12-08T09:00:00.000+0530", 3600),
+                    worklog_json("3", "me", "2026-12-07T09:00:00.000+0530", 3600)
+                ]
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/rest/api/3/issue/10002/worklog"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "startAt": 0,
+                "total": 1,
+                "worklogs": [worklog_json("4", "me", "2026-12-08T14:00:00.000+0530", 1800)]
+            })))
+            .mount(&server)
+            .await;
+
+        let hours = clock(&server).await.get_logged_time(date()).await.unwrap();
+        assert_eq!(hours, 1.5);
+    }
+}

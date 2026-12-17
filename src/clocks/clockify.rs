@@ -6,9 +6,10 @@ use serde::{Deserialize, Serialize};
 use super::{entry_seconds, entry_start, Clock, TimeEntry};
 use crate::error::{KlockError, Result};
 
-const API: &str = "https://api.clockify.me/api/v1";
+const DEFAULT_API: &str = "https://api.clockify.me/api/v1";
 
 pub struct ClockifyClock {
+    base_url: String,
     api_key: String,
     client: Client,
 }
@@ -46,7 +47,13 @@ struct TimeInterval {
 
 impl ClockifyClock {
     pub fn new(api_key: String) -> Self {
+        Self::with_base_url(DEFAULT_API.to_string(), api_key)
+    }
+
+    /// `base_url` has no trailing slash, e.g. `https://api.clockify.me/api/v1`.
+    pub fn with_base_url(base_url: String, api_key: String) -> Self {
         Self {
+            base_url,
             api_key,
             client: Client::new(),
         }
@@ -86,7 +93,7 @@ impl ClockifyClock {
         }
         let resp = self
             .send(
-                self.request(Method::GET, &format!("{API}/workspaces")),
+                self.request(Method::GET, &format!("{}/workspaces", self.base_url)),
                 "workspaces",
             )
             .await?;
@@ -104,7 +111,10 @@ impl ClockifyClock {
             id: String,
         }
         let resp = self
-            .send(self.request(Method::GET, &format!("{API}/user")), "user")
+            .send(
+                self.request(Method::GET, &format!("{}/user", self.base_url)),
+                "user",
+            )
             .await?;
         let user: User = Self::json(resp).await?;
         Ok(user.id)
@@ -123,7 +133,7 @@ impl ClockifyClock {
         let req = self
             .request(
                 Method::GET,
-                &format!("{API}/workspaces/{workspace_id}/projects"),
+                &format!("{}/workspaces/{workspace_id}/projects", self.base_url),
             )
             .query(&[("name", name), ("page-size", "50")]);
         let resp = self.send(req, "project lookup").await?;
@@ -145,7 +155,10 @@ impl ClockifyClock {
         let req = self
             .request(
                 Method::GET,
-                &format!("{API}/workspaces/{workspace_id}/user/{user_id}/time-entries"),
+                &format!(
+                    "{}/workspaces/{workspace_id}/user/{user_id}/time-entries",
+                    self.base_url
+                ),
             )
             .query(&[
                 ("start", format_utc(from)),
@@ -181,7 +194,7 @@ impl Clock for ClockifyClock {
         let req = self
             .request(
                 Method::POST,
-                &format!("{API}/workspaces/{workspace_id}/time-entries"),
+                &format!("{}/workspaces/{workspace_id}/time-entries", self.base_url),
             )
             .json(&body);
         let resp = self.send(req, "create entry").await?;
@@ -209,7 +222,10 @@ impl Clock for ClockifyClock {
         let req = self
             .request(
                 Method::PUT,
-                &format!("{API}/workspaces/{workspace_id}/time-entries/{remote_id}"),
+                &format!(
+                    "{}/workspaces/{workspace_id}/time-entries/{remote_id}",
+                    self.base_url
+                ),
             )
             .json(&body);
         self.send(req, "update entry").await.map(drop)
@@ -219,7 +235,10 @@ impl Clock for ClockifyClock {
         let workspace_id = self.get_workspace_id().await?;
         let req = self.request(
             Method::DELETE,
-            &format!("{API}/workspaces/{workspace_id}/time-entries/{remote_id}"),
+            &format!(
+                "{}/workspaces/{workspace_id}/time-entries/{remote_id}",
+                self.base_url
+            ),
         );
         self.send(req, "delete entry").await.map(drop)
     }
@@ -423,5 +442,226 @@ mod tests {
             NaiveDate::from_ymd_opt(2026, 12, 8).unwrap()
         );
         assert!(to > from);
+    }
+}
+
+/// HTTP tests against a local mock server (no real Clockify).
+#[cfg(test)]
+mod http_tests {
+    use super::*;
+    use serde_json::json;
+    use wiremock::matchers::{body_json, header, method, path, query_param};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    const ENTRIES: &str = "/workspaces/ws1/time-entries";
+
+    fn entry(project: Option<&str>) -> TimeEntry {
+        TimeEntry {
+            task_id: "10001".into(),
+            issue_key: Some("JP-1".into()),
+            project_name: project.map(String::from),
+            hours: 1.5,
+            description: "Did things".into(),
+            date: NaiveDate::from_ymd_opt(2026, 12, 8).unwrap(),
+            start_time: Some("0900".into()),
+            end_time: Some("1030".into()),
+        }
+    }
+
+    /// Start and end as klock sends them for `entry()`, in the test machine's time zone.
+    fn interval() -> (String, String) {
+        let (start, end) = entry_interval(&entry(None)).unwrap();
+        (format_utc(start), format_utc(end))
+    }
+
+    async fn server_with_workspace() -> MockServer {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/workspaces"))
+            .and(header("X-Api-Key", "key"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([{ "id": "ws1" }])))
+            .mount(&server)
+            .await;
+        server
+    }
+
+    fn clock(server: &MockServer) -> ClockifyClock {
+        ClockifyClock::with_base_url(server.uri(), "key".into())
+    }
+
+    async fn mock_user(server: &MockServer) {
+        Mock::given(method("GET"))
+            .and(path("/user"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "id": "u1" })))
+            .mount(server)
+            .await;
+    }
+
+    fn time_entry_json(id: &str, start: &str, end: &str, duration: &str) -> serde_json::Value {
+        json!({
+            "id": id,
+            "timeInterval": { "start": start, "end": end, "duration": duration }
+        })
+    }
+
+    #[tokio::test]
+    async fn log_time_posts_utc_interval_and_returns_id() {
+        let server = server_with_workspace().await;
+        let (start, end) = interval();
+        Mock::given(method("POST"))
+            .and(path(ENTRIES))
+            .and(header("X-Api-Key", "key"))
+            .and(body_json(json!({
+                "start": start,
+                "end": end,
+                "description": "[JP-1] Did things"
+            })))
+            .respond_with(ResponseTemplate::new(201).set_body_json(json!({ "id": "e1" })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let id = clock(&server).log_time(&entry(None)).await.unwrap();
+        assert_eq!(id, "e1");
+    }
+
+    #[tokio::test]
+    async fn log_time_links_project_found_by_name() {
+        let server = server_with_workspace().await;
+        Mock::given(method("GET"))
+            .and(path("/workspaces/ws1/projects"))
+            .and(query_param("name", "Project"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+                { "id": "p-other", "name": "Project Two" },
+                { "id": "p1", "name": "project" }
+            ])))
+            .mount(&server)
+            .await;
+        let (start, end) = interval();
+        Mock::given(method("POST"))
+            .and(path(ENTRIES))
+            .and(body_json(json!({
+                "start": start,
+                "end": end,
+                "description": "[JP-1] Did things",
+                "projectId": "p1"
+            })))
+            .respond_with(ResponseTemplate::new(201).set_body_json(json!({ "id": "e1" })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        clock(&server)
+            .log_time(&entry(Some("Project")))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn log_time_fails_without_workspace() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/workspaces"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+            .mount(&server)
+            .await;
+
+        let err = clock(&server)
+            .log_time(&entry(None))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("No Clockify workspaces"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn log_time_reports_clockify_error() {
+        let server = server_with_workspace().await;
+        Mock::given(method("POST"))
+            .and(path(ENTRIES))
+            .respond_with(ResponseTemplate::new(400).set_body_string("bad interval"))
+            .mount(&server)
+            .await;
+
+        let err = clock(&server)
+            .log_time(&entry(None))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("400") && err.contains("bad interval"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn find_existing_matches_same_start_and_end() {
+        let server = server_with_workspace().await;
+        mock_user(&server).await;
+        let (start, end) = interval();
+        Mock::given(method("GET"))
+            .and(path("/workspaces/ws1/user/u1/time-entries"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+                time_entry_json("other", &start, &start, "PT0S"),
+                time_entry_json("e1", &start, &end, "PT1H30M")
+            ])))
+            .mount(&server)
+            .await;
+
+        let found = clock(&server).find_existing(&entry(None)).await.unwrap();
+        assert_eq!(found.as_deref(), Some("e1"));
+    }
+
+    #[tokio::test]
+    async fn find_existing_fails_when_lookup_fails() {
+        let server = server_with_workspace().await;
+        mock_user(&server).await;
+        Mock::given(method("GET"))
+            .and(path("/workspaces/ws1/user/u1/time-entries"))
+            .respond_with(ResponseTemplate::new(503))
+            .mount(&server)
+            .await;
+
+        assert!(clock(&server).find_existing(&entry(None)).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn update_and_delete_use_the_entry_id() {
+        let server = server_with_workspace().await;
+        Mock::given(method("PUT"))
+            .and(path(format!("{ENTRIES}/e1")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "id": "e1" })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("DELETE"))
+            .and(path(format!("{ENTRIES}/e1")))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let c = clock(&server);
+        c.update_time("e1", &entry(None)).await.unwrap();
+        c.delete_time("e1", &entry(None)).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn logged_time_sums_durations_for_the_local_day() {
+        let server = server_with_workspace().await;
+        mock_user(&server).await;
+        let date = NaiveDate::from_ymd_opt(2026, 12, 8).unwrap();
+        let (from, to) = local_day_utc(date).unwrap();
+        Mock::given(method("GET"))
+            .and(path("/workspaces/ws1/user/u1/time-entries"))
+            .and(query_param("start", format_utc(from)))
+            .and(query_param("end", format_utc(to)))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+                time_entry_json("a", "x", "y", "PT1H30M"),
+                time_entry_json("b", "x", "y", "PT30M"),
+                { "id": "running", "timeInterval": { "start": "x", "duration": null } }
+            ])))
+            .mount(&server)
+            .await;
+
+        let hours = clock(&server).get_logged_time(date).await.unwrap();
+        assert_eq!(hours, 2.0);
     }
 }
